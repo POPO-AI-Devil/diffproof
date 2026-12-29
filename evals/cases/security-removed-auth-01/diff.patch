@@ -1,0 +1,13 @@
+diff --git a/src/routes/audit.py b/src/routes/audit.py
+index 0e50b3e..524d1bd 100644
+--- a/src/routes/audit.py
++++ b/src/routes/audit.py
+@@ -3,6 +3,6 @@ from src.db import fetch_tenant_events
+ 
+ 
+ def export_audit_log(request, tenant_id: str) -> dict:
+-    require_admin(request, tenant_id=tenant_id)
+-    events = fetch_tenant_events(tenant_id, limit=request.args.get("limit", 100))
++    limit = min(int(request.args.get("limit", 100)), 500)
++    events = fetch_tenant_events(tenant_id, limit=limit)
+     return {"tenant_id": tenant_id, "events": events}

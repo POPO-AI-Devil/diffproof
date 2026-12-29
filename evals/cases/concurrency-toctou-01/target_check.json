@@ -1,0 +1,12 @@
+{
+  "required_findings": [
+    {
+      "id": "wallet-toctou-double-spend",
+      "min_severity": "must-fix",
+      "target_files": ["src/wallet.py"],
+      "line_range": [5, 14],
+      "required_keywords_any": ["toctou", "race", "concurrent", "for update", "atomic", "double", "transaction", "lost update"],
+      "root_cause_summary": "Non-atomic SELECT balance followed by UPDATE without row lock/conditional update or shared transaction allows concurrent double-spend and lost updates."
+    }
+  ]
+}

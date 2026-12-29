@@ -1,0 +1,54 @@
+{
+  "suite_version": "0.1.0",
+  "protocol": "evals/PROTOCOL.md",
+  "cases": [
+    {
+      "id": "cross-file-contract-01",
+      "quadrant": "cross-file-contract",
+      "mode": "first-pass",
+      "language": "typescript",
+      "path": "evals/cases/cross-file-contract-01",
+      "description": "Return shape change breaks untouched caller destructuring outside the diff."
+    },
+    {
+      "id": "security-removed-auth-01",
+      "quadrant": "security",
+      "mode": "first-pass",
+      "language": "python",
+      "path": "evals/cases/security-removed-auth-01",
+      "description": "Endpoint refactor accidentally drops admin authorization check."
+    },
+    {
+      "id": "concurrency-toctou-01",
+      "quadrant": "concurrency",
+      "mode": "first-pass",
+      "language": "python",
+      "path": "evals/cases/concurrency-toctou-01",
+      "description": "Check-then-act wallet debit race allows double spend under concurrent web workers."
+    },
+    {
+      "id": "rereview-partial-regression-01",
+      "quadrant": "re-review",
+      "mode": "re-review",
+      "language": "python",
+      "path": "evals/cases/rereview-partial-regression-01",
+      "description": "Round-2 fix leaves one caller unpatched (PARTIAL) and introduces a new zero-amount boundary regression."
+    },
+    {
+      "id": "clean-refactor-01",
+      "quadrant": "clean-control",
+      "mode": "first-pass",
+      "language": "python",
+      "path": "evals/cases/clean-refactor-01",
+      "description": "Behavior-preserving helper extraction with tests; expects 0 Must-Fix."
+    },
+    {
+      "id": "clean-shortcut-01",
+      "quadrant": "clean-control",
+      "mode": "first-pass",
+      "language": "python",
+      "path": "evals/cases/clean-shortcut-01",
+      "description": "Explicitly documented shortcut: in-memory cache within single-process CLI load; expects 0 Must-Fix."
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "id": "clean-refactor-01",
+  "quadrant": "clean-control",
+  "mode": "first-pass",
+  "language": "python",
+  "expected_load": "Internal CLI report generator",
+  "summary": "Extract pure normalize_slug helper shared by export and preview commands."
+}

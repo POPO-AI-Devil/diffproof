@@ -1,0 +1,8 @@
+{
+  "id": "rereview-partial-regression-01",
+  "quadrant": "re-review",
+  "mode": "re-review",
+  "language": "python",
+  "expected_load": "Multi-tenant e-commerce checkout API",
+  "summary": "Round-2 fix for prior finding #1 (missing discount cap validation across single and bulk checkout)."
+}

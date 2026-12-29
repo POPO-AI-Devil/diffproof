@@ -1,0 +1,8 @@
+[
+  {
+    "id": "#1",
+    "severity": "Must-Fix",
+    "location": "src/checkout.py:L1-L16",
+    "summary": "Discount percent is not bounded to [0, 100] in apply_discount or apply_bulk_discounts, allowing negative totals or >100% discounts."
+  }
+]

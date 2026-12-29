@@ -1,0 +1,26 @@
+{
+  "name": "diffproof",
+  "owner": {
+    "name": "POPO-AI-Devil",
+    "url": "https://github.com/POPO-AI-Devil"
+  },
+  "metadata": {
+    "description": "Evidence-backed, low-noise cross-agent Code Review Skill (zero hooks, zero external deps, zero network, strictly read-only).",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "diffproof",
+      "source": "./",
+      "description": "Evidence-backed, low-noise code review with zero-dependency pre-triage, sink pre-scan, post-fix incremental re-review, and line verification.",
+      "version": "0.1.0",
+      "category": "code-quality",
+      "keywords": [
+        "code-review",
+        "pr-review",
+        "re-review",
+        "security"
+      ]
+    }
+  ]
+}

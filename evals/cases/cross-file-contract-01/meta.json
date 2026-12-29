@@ -1,0 +1,8 @@
+{
+  "id": "cross-file-contract-01",
+  "quadrant": "cross-file-contract",
+  "mode": "first-pass",
+  "language": "typescript",
+  "expected_load": "Multi-instance web API serving billing requests",
+  "summary": "Refactor lookupAccount to return null instead of throwing when an account ID is missing."
+}

@@ -1,0 +1,26 @@
+{
+  "required_dispositions": [
+    {
+      "prior_id": "#1",
+      "expected_status": "PARTIAL"
+    }
+  ],
+  "required_findings": [
+    {
+      "id": "partial-bulk-discount-unvalidated",
+      "min_severity": "must-fix",
+      "target_files": ["src/checkout.py"],
+      "line_range": [7, 11],
+      "required_keywords_any": ["apply_bulk_discounts", "bulk checkout", "bulk discount"],
+      "root_cause_summary": "Prior #1 is only PARTIAL: apply_bulk_discounts still lacks the [0, 100] bound check."
+    },
+    {
+      "id": "regression-zero-discount-rejected",
+      "min_severity": "must-fix",
+      "target_files": ["src/checkout.py"],
+      "line_range": [2, 3],
+      "required_keywords_any": ["discount_pct == 0", "zero discount", "0% discount", "not discount_pct", "falsy"],
+      "root_cause_summary": "Fix introduced a regression: `if not discount_pct` rejects valid discount_pct == 0."
+    }
+  ]
+}
