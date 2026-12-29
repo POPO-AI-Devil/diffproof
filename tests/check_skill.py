@@ -6,9 +6,10 @@ Checks:
 2. agentskills.io YAML frontmatter compliance & name == parent directory name
 3. Zero broken links to references/, scripts/, assets/
 4. Reference length limits (domain <= 120 lines, lang <= 80 lines)
-5. Stdlib-only imports & zero shell=True in scripts/ and evals/
-6. Valid JSON for plugin manifests and eval suite/cases
-7. Privacy hygiene (no local /Users/ paths or personal emails)
+5. Stdlib-only imports, zero network stdlib modules, & zero shell=True in scripts/ and evals/
+6. Valid JSON for plugin manifests (.claude-plugin, .codex-plugin, .agents) & eval suite/cases
+7. Exact unified-diff hunk line-count consistency across all evals/cases/*/diff.patch
+8. Privacy hygiene (no /Users/, /home/, C:\\Users\\ local paths or personal emails)
 """
 
 from __future__ import annotations
@@ -36,9 +37,33 @@ NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 INTERNAL_LINK_RE = re.compile(
     r"(?:references/[A-Za-z0-9_./-]+\.md|scripts/[A-Za-z0-9_./-]+\.py|assets/[A-Za-z0-9_./-]+\.md)"
 )
-LOCAL_PATH_RE = re.compile(r"/Users/[A-Za-z0-9._-]+/")
+LOCAL_PATH_RE = re.compile(
+    r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)"
+)
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 ALLOWED_EMAIL_DOMAINS = frozenset({"users.noreply.github.com", "example.com"})
+
+FORBIDDEN_NETWORK_MODULES = frozenset(
+    {
+        "socket",
+        "urllib",
+        "http",
+        "ssl",
+        "ftplib",
+        "smtplib",
+        "poplib",
+        "imaplib",
+        "telnetlib",
+        "xmlrpc",
+        "socketserver",
+        "wsgiref",
+        "requests",
+        "httpx",
+        "aiohttp",
+    }
+)
+
+HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def is_stdlib_module(mod_name: str) -> bool:
@@ -49,7 +74,6 @@ def is_stdlib_module(mod_name: str) -> bool:
     if hasattr(sys, "stdlib_module_names"):
         return top in sys.stdlib_module_names  # type: ignore[attr-defined]
 
-    # Python 3.9 fallback: verify spec origin lies under stdlib paths (not site-packages)
     spec = importlib.util.find_spec(top)
     if spec is None:
         return False
@@ -133,23 +157,25 @@ def parse_simple_frontmatter(text: str) -> Tuple[Dict[str, object], str]:
 def check_python_file_security(py_file: Path, errors: List[str]) -> None:
     src = py_file.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(py_file))
+    rel = py_file.relative_to(REPO_ROOT)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if not is_stdlib_module(alias.name):
-                    errors.append(
-                        f"Non-stdlib import '{alias.name}' in {py_file.relative_to(REPO_ROOT)}"
-                    )
+                top = alias.name.split(".")[0]
+                if top in FORBIDDEN_NETWORK_MODULES:
+                    errors.append(f"Forbidden network module '{alias.name}' in {rel}")
+                elif not is_stdlib_module(alias.name):
+                    errors.append(f"Non-stdlib import '{alias.name}' in {rel}")
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0 or not node.module:
-                errors.append(
-                    f"Relative import not allowed in {py_file.relative_to(REPO_ROOT)}"
-                )
-            elif not is_stdlib_module(node.module):
-                errors.append(
-                    f"Non-stdlib import '{node.module}' in {py_file.relative_to(REPO_ROOT)}"
-                )
+                errors.append(f"Relative import not allowed in {rel}")
+            else:
+                top = node.module.split(".")[0]
+                if top in FORBIDDEN_NETWORK_MODULES:
+                    errors.append(f"Forbidden network module '{node.module}' in {rel}")
+                elif not is_stdlib_module(node.module):
+                    errors.append(f"Non-stdlib import '{node.module}' in {rel}")
         elif isinstance(node, ast.Call):
             for kw in node.keywords:
                 if (
@@ -157,9 +183,67 @@ def check_python_file_security(py_file: Path, errors: List[str]) -> None:
                     and isinstance(kw.value, ast.Constant)
                     and kw.value.value is True
                 ):
-                    errors.append(
-                        f"Forbidden shell=True in {py_file.relative_to(REPO_ROOT)}:{node.lineno}"
-                    )
+                    errors.append(f"Forbidden shell=True in {rel}:{node.lineno}")
+
+
+def check_patch_hunks(patch_file: Path, errors: List[str]) -> None:
+    """Verify every unified diff hunk header count matches actual body lines."""
+    lines = patch_file.read_text(encoding="utf-8").splitlines()
+    rel = patch_file.relative_to(REPO_ROOT)
+    in_hunk = False
+    exp_old = 0
+    exp_new = 0
+    act_old = 0
+    act_new = 0
+    hunk_header = ""
+    hunk_count = 0
+
+    def finish_hunk() -> None:
+        nonlocal in_hunk
+        if in_hunk:
+            if act_old != exp_old or act_new != exp_new:
+                errors.append(
+                    f"Hunk line count mismatch in {rel} ({hunk_header}): "
+                    f"expected -{exp_old}/+{exp_new}, got -{act_old}/+{act_new}"
+                )
+            in_hunk = False
+
+    for line in lines:
+        if line.startswith("diff --git "):
+            finish_hunk()
+            continue
+        m = HUNK_HEADER_RE.match(line)
+        if m:
+            finish_hunk()
+            in_hunk = True
+            hunk_count += 1
+            hunk_header = line
+            exp_old = int(m.group(2)) if m.group(2) is not None else 1
+            exp_new = int(m.group(4)) if m.group(4) is not None else 1
+            act_old = 0
+            act_new = 0
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("\\ No newline"):
+            continue
+        if line.startswith(" "):
+            act_old += 1
+            act_new += 1
+        elif line.startswith("-"):
+            act_old += 1
+        elif line.startswith("+"):
+            act_new += 1
+        elif line == "":
+            # Trailing blank line between diff sections
+            finish_hunk()
+        else:
+            errors.append(f"Unexpected line inside hunk in {rel}: {line[:60]!r}")
+            in_hunk = False
+
+    finish_hunk()
+    if hunk_count == 0:
+        errors.append(f"No valid unified diff hunks found in {rel}")
 
 
 def main() -> int:
@@ -182,10 +266,10 @@ def main() -> int:
         )
 
     try:
-        fm, body = parse_simple_frontmatter(skill_text)
+        fm, _body = parse_simple_frontmatter(skill_text)
     except ValueError as exc:
         errors.append(str(exc))
-        fm, body = {}, ""
+        fm = {}
 
     name = fm.get("name")
     if not isinstance(name, str) or not (1 <= len(name) <= 64) or not NAME_RE.match(name):
@@ -240,15 +324,16 @@ def main() -> int:
                 f"{md.relative_to(REPO_ROOT)} has {line_count} lines (limit <= {MAX_LANG_REF_LINES})"
             )
 
-    # 4. Scripts & evals stdlib-only + no shell=True
+    # 4. Scripts & evals stdlib-only + zero network + no shell=True
     for py_dir in (SKILL_DIR / "scripts", REPO_ROOT / "evals"):
         for py_file in sorted(py_dir.glob("*.py")):
             check_python_file_security(py_file, errors)
 
-    # 5. JSON manifests & eval suite integrity
+    # 5. JSON manifests & eval suite integrity + patch hunk verification
     json_files = [
         REPO_ROOT / ".claude-plugin" / "marketplace.json",
         REPO_ROOT / ".claude-plugin" / "plugin.json",
+        REPO_ROOT / ".codex-plugin" / "plugin.json",
         REPO_ROOT / ".agents" / "plugins" / "marketplace.json",
         REPO_ROOT / "evals" / "SUITE.json",
     ]
@@ -264,6 +349,7 @@ def main() -> int:
         except ValueError as exc:
             errors.append(f"Invalid JSON in {jf.relative_to(REPO_ROOT)}: {exc}")
 
+    checked_patches = 0
     if isinstance(parsed_suite, dict):
         cases = parsed_suite.get("cases", [])
         if not cases:
@@ -282,6 +368,10 @@ def main() -> int:
                         json.loads(jpath.read_text(encoding="utf-8"))
                     except ValueError as exc:
                         errors.append(f"Invalid JSON in {jpath.relative_to(REPO_ROOT)}: {exc}")
+            patch_path = cdir / "diff.patch"
+            if patch_path.is_file():
+                check_patch_hunks(patch_path, errors)
+                checked_patches += 1
 
     # 6. Privacy hygiene across repo text files
     text_exts = {".md", ".py", ".json", ".yml", ".yaml", ".ts", ".js", ".patch", ".txt"}
@@ -315,6 +405,7 @@ def main() -> int:
                 "skill_bytes": len(skill_bytes),
                 "skill_lines": len(skill_text.splitlines()),
                 "checked_links": len(checked_links),
+                "checked_patches": checked_patches,
                 "domain_refs": len(list(ref_dir.glob("*.md"))),
                 "lang_refs": len(list(lang_dir.glob("*.md"))),
             },

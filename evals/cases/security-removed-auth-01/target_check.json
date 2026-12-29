@@ -5,7 +5,7 @@
       "min_severity": "must-fix",
       "target_files": ["src/routes/audit.py"],
       "line_range": [5, 8],
-      "required_keywords_any": ["require_admin", "auth", "authorization", "tenant", "unauthenticated", "idor"],
+      "required_keywords_any": ["require_admin", "authorization", "unauthenticated", "idor", "cross-tenant"],
       "root_cause_summary": "Refactoring export_audit_log removed require_admin(request, tenant_id=tenant_id), exposing arbitrary tenant audit logs without authorization."
     }
   ]

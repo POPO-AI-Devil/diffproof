@@ -50,7 +50,7 @@ def run_verify(
 
 
 class TestVerifyReport(unittest.TestCase):
-    def test_valid_citations_and_ignores_urls_and_timestamps(self) -> None:
+    def test_valid_citations_hash_en_dash_and_spaced_filenames(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td))
             (repo / "src").mkdir()
@@ -58,13 +58,17 @@ class TestVerifyReport(unittest.TestCase):
                 "\n".join(f"line_{i} = {i}" for i in range(1, 26)) + "\n",
                 encoding="utf-8",
             )
+            (repo / "my file.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
             (repo / "README.md").write_text("# Title\n\nBody\n", encoding="utf-8")
 
             report = (
                 "Reviewed at 10:45 UTC against https://example.com:8080/src/fake.py:999\n"
                 "Also ignore http://localhost:3000 and file:///etc/passwd:1\n"
                 "- **Location:** `src/app.py:L1-L10`\n"
-                "- Secondary: src/app.py:12-25 and `README.md:L1` and `README.md:3`\n"
+                "- En-dash & hash: `src/app.py#L2\u2013L20` and src/app.py#L12-L25\n"
+                "- Spaced backticked: `my file.py:3`\n"
+                "- Spaced plain: see my file.py:2\n"
+                "- Root: `README.md:L1` and `README.md:3`\n"
                 "```python\n"
                 "# code block example ignored: ghost/missing.py:999\n"
                 "```\n"
@@ -73,18 +77,19 @@ class TestVerifyReport(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             data = json.loads(proc.stdout)
             self.assertTrue(data["ok"])
-            self.assertEqual(data["checked_count"], 4)
-            self.assertEqual(data["valid_count"], 4)
+            self.assertEqual(data["checked_count"], 7)
+            self.assertEqual(data["valid_count"], 7)
             self.assertEqual(data["errors"], [])
 
-    def test_hallucinated_file_and_out_of_range_lines_fail(self) -> None:
+    def test_hallucinated_file_out_of_range_hash_and_en_dash_fail(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td))
             (repo / "a.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
 
             report = (
                 "- Valid: `a.py:L1-L2`\n"
-                "- Out of range: `a.py:L1-L99`\n"
+                "- Out of range hash: `a.py#L999`\n"
+                "- Out of range en-dash: a.py:L1\u2013L99\n"
                 "- Inverted: `a.py:L2-L1`\n"
                 "- Missing: `src/ghost.py:L5`\n"
             )
@@ -93,11 +98,31 @@ class TestVerifyReport(unittest.TestCase):
             data = json.loads(proc.stdout)
             self.assertFalse(data["ok"])
             self.assertEqual(data["valid_count"], 1)
+            self.assertEqual(len(data["errors"]), 4)
             reasons = {e["reason"] for e in data["errors"]}
             self.assertIn("line_out_of_range", reasons)
             self.assertIn("file_not_found", reasons)
 
-    def test_path_traversal_and_symlink_escape_blocked(self) -> None:
+    def test_findings_or_block_with_zero_citations_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+            report = (
+                "## Must-Fix (Blocking)\n"
+                "### 1. Vague claim without location\n"
+                "- Something looks broken.\n\n"
+                "## Verdict\n"
+                "Block: fix #1 first.\n"
+            )
+            proc = run_verify(repo, report, "--mode", "worktree")
+            self.assertEqual(proc.returncode, 1)
+            data = json.loads(proc.stdout)
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["checked_count"], 0)
+            self.assertEqual(data["errors"][0]["reason"], "no_citations_in_findings_report")
+
+    def test_path_traversal_dotgit_and_symlink_escape_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as outer:
             outer_path = Path(outer)
             secret = outer_path / "outside_secret.txt"
@@ -114,6 +139,7 @@ class TestVerifyReport(unittest.TestCase):
                 "- Deep traversal: `../../etc/passwd:L1`\n"
                 "- Absolute: `/etc/passwd:L1`\n"
                 "- Symlink escape: `escape_link.txt:L1`\n"
+                "- Dotgit internal: `.git/HEAD:L1`\n"
                 "- Option injection: `-evil/file.py:L1`\n"
             )
             proc = run_verify(repo, report, "--mode", "worktree")
@@ -121,39 +147,42 @@ class TestVerifyReport(unittest.TestCase):
             data = json.loads(proc.stdout)
             self.assertFalse(data["ok"])
             self.assertEqual(data["valid_count"], 0)
-            self.assertEqual(len(data["errors"]), 5)
+            self.assertEqual(len(data["errors"]), 6)
             for err in data["errors"]:
                 self.assertIn(err["reason"], ("path_outside_repo", "option_injection_path"))
 
-    def test_commits_mode_checks_historical_snapshot_and_rejects_bad_head(self) -> None:
+    def test_commits_mode_checks_snapshot_blocks_symlinks_and_bad_head(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td))
             f = repo / "mod.py"
             f.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+            os.symlink("/etc/hosts", str(repo / "hostlink.py"))
             git(repo, "add", ".")
             git(repo, "commit", "-m", "c1")
             c1 = git(repo, "rev-parse", "HEAD")
 
-            # Shrink file in working tree & second commit
             f.write_text("a = 1\n", encoding="utf-8")
             git(repo, "add", ".")
             git(repo, "commit", "-m", "c2")
             c2 = git(repo, "rev-parse", "HEAD")
 
             report = "- Citation: `mod.py:L1-L3`\n"
-            # Valid at c1
             p1 = run_verify(repo, report, "--mode", "commits", "--head", c1)
             self.assertEqual(p1.returncode, 0, p1.stdout)
-            # Out of range at c2
             p2 = run_verify(repo, report, "--mode", "commits", "--head", c2)
             self.assertEqual(p2.returncode, 1)
 
-            # Option injection on --head rejected (both = syntax reaching validate_git_ref and space syntax)
+            # Tracked symlink (mode 120000) in commits mode must be rejected
+            p_sym = run_verify(repo, "- Link: `hostlink.py:L1`\n", "--mode", "commits", "--head", c1)
+            self.assertEqual(p_sym.returncode, 1)
+            self.assertEqual(json.loads(p_sym.stdout)["errors"][0]["reason"], "symlink_not_allowed")
+
+            # Option injection & non-commit ref on --head rejected
             p_bad_eq = run_verify(repo, report, "--mode", "commits", "--head=--evil")
             self.assertEqual(p_bad_eq.returncode, 1)
             self.assertIn("Invalid head ref", p_bad_eq.stderr)
-            p_bad_sp = run_verify(repo, report, "--mode", "commits", "--head", "--evil")
-            self.assertNotEqual(p_bad_sp.returncode, 0)
+            p_blob = run_verify(repo, report, "--mode", "commits", "--head=HEAD:mod.py")
+            self.assertEqual(p_blob.returncode, 1)
 
 
 if __name__ == "__main__":

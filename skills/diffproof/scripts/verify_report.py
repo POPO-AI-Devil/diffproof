@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """DiffProof post-review line citation verifier (Python 3.9+ stdlib only, read-only).
 
-Parses `path/to/file:L12`, `path/to/file:L12-L20`, `path/to/file:12`, and
-`path/to/file:12-20` citations from a review report, enforces strict repository
-root containment (preventing path traversal and symlink escapes), and validates
-that each file exists and every line number falls within [1, total_lines].
+Parses `path/to/file:L12`, `path/to/file:L12-L20`, `path/to/file#L12-L20`,
+`path/to/file:12`, `path/to/file:12-20`, en-dash ranges (`L2–L20`), and
+backticked paths with spaces from a review report. Enforces strict repository
+root containment (blocking path traversal, `.git` internal paths, and symlink
+escapes), verifies line ranges against worktree or commit blobs, and fails
+closed when a report contains findings or a Block verdict with zero citations.
 """
 
 from __future__ import annotations
@@ -18,11 +20,25 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "color.ui=never",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "core.fsmonitor=false",
+)
+
+STRIPPED_GIT_ENV_VARS = frozenset({"GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS"})
+
 # Strip fenced code blocks and URLs before parsing citations.
 FENCED_BLOCK_RE = re.compile(r"(?m)^[ \t]*```[^\n]*\n[\s\S]*?^[ \t]*```[ \t]*$")
 URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s)\]>\"'`]+")
 
-# Matches paths with `/` or file extension or known extensionless filenames + :L?start(-L?end)?
 EXTENSIONLESS_FILES = frozenset(
     {
         "Makefile",
@@ -39,16 +55,33 @@ EXTENSIONLESS_FILES = frozenset(
     }
 )
 
-# Avoid matching common host TLDs when no slash is present (e.g. example.com:8080)
 NON_FILE_TLDS = frozenset({"com", "org", "net", "io", "dev", "gov", "edu", "local"})
 
-CITATION_RE = re.compile(
+# 1) Backticked citations (supports spaces in filenames, : or #, - or en-dash)
+BACKTICK_CITATION_RE = re.compile(
+    r"`(?P<path>[^`\n\r]+?)(?:(?P<sep>:|#L?))(?P<lprefix>L?)(?P<start>\d+)(?:[-\u2013](?:L?)(?P<end>\d+))?`"
+)
+
+# 2) Unbackticked citations (supports :L12, #L12, :12, L12-L20, L12–L20)
+PLAIN_CITATION_RE = re.compile(
     r"(?<![\w./\\-])"
     r"(?P<path>(?:[A-Za-z]:)?[\w.@/-]+)"
-    r":(?P<lprefix>L?)(?P<start>\d+)"
-    r"(?:-(?:L?)(?P<end>\d+))?"
+    r"(?P<sep>:|#L)"
+    r"(?P<lprefix>L?)(?P<start>\d+)"
+    r"(?:[-\u2013](?:L?)(?P<end>\d+))?"
     r"(?![\w/-])"
 )
+
+FINDING_SECTION_RE = re.compile(
+    r"(?im)^##\s+(?:Must-Fix|Should-Fix|New Regressions|Remaining Unresolved).*$"
+)
+VERDICT_BLOCK_RE = re.compile(
+    r"(?im)^(?:##\s+Verdict\s*\n+\s*`?Block\b|Verdict\s*:\s*`?Block\b)"
+)
+
+
+def sanitized_env() -> Dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in STRIPPED_GIT_ENV_VARS}
 
 
 def validate_git_ref(ref: str, label: str) -> str:
@@ -62,10 +95,11 @@ def validate_git_ref(ref: str, label: str) -> str:
 def run_git(
     repo: str, args: Sequence[str], *, text: bool = False
 ) -> subprocess.CompletedProcess[Any]:
-    cmd = ["git", "-c", "core.quotepath=false", *args]
+    cmd = ["git", *SAFE_GIT_CONFIG_FLAGS, *args]
     return subprocess.run(
         cmd,
         cwd=repo,
+        env=sanitized_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=text,
@@ -79,7 +113,6 @@ def looks_like_file_citation(path_token: str, has_l_prefix: bool) -> bool:
     if not path_token or path_token.isdigit():
         return False
     if "/" in path_token:
-        # Real relative/absolute/traversal path like src/a.py, ../etc/passwd, /etc/passwd
         return True
     if path_token in EXTENSIONLESS_FILES:
         return True
@@ -93,46 +126,37 @@ def looks_like_file_citation(path_token: str, has_l_prefix: bool) -> bool:
     return False
 
 
-def parse_citations(report_text: str) -> List[Dict[str, Any]]:
-    """Extract all file:line citations from markdown/plain text report."""
-    cleaned = FENCED_BLOCK_RE.sub("\n", report_text)
-    cleaned = URL_RE.sub(" ", cleaned)
+def has_unreferenced_findings(report_text: str) -> bool:
+    """Return True if the report declares findings or a Block verdict."""
+    if VERDICT_BLOCK_RE.search(report_text):
+        return True
 
-    citations: List[Dict[str, Any]] = []
-    seen: Set[Tuple[str, int, int]] = set()
-    for match in CITATION_RE.finditer(cleaned):
-        raw_path = match.group("path")
-        has_l = bool(match.group("lprefix"))
-        if not looks_like_file_citation(raw_path, has_l):
+    lines = report_text.splitlines()
+    in_finding_section = False
+    for line in lines:
+        if line.startswith("## "):
+            in_finding_section = bool(FINDING_SECTION_RE.match(line))
             continue
-        start = int(match.group("start"))
-        end_s = match.group("end")
-        end = int(end_s) if end_s is not None else start
-        key = (raw_path, start, end)
-        if key in seen:
-            continue
-        seen.add(key)
-        citations.append(
-            {
-                "raw": match.group(0),
-                "path": raw_path,
-                "start": start,
-                "end": end,
-            }
-        )
-    return citations
+        if in_finding_section:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(">") or stripped.startswith("<!--"):
+                continue
+            return True
+    return False
 
 
 def check_path_safety(raw_path: str) -> Optional[str]:
-    """Return error reason if path attempts traversal, absolute escape, or option injection."""
+    """Return error reason if path attempts traversal, .git access, absolute escape, or option injection."""
     if "\x00" in raw_path or "\\" in raw_path:
         return "invalid_path_characters"
     if raw_path.startswith("-"):
         return "option_injection_path"
     if raw_path.startswith("/") or (len(raw_path) >= 2 and raw_path[1] == ":"):
         return "path_outside_repo"
-    parts = raw_path.split("/")
+    parts = [p for p in raw_path.split("/") if p]
     if any(part == ".." for part in parts):
+        return "path_outside_repo"
+    if any(part.lower() == ".git" for part in parts):
         return "path_outside_repo"
     return None
 
@@ -190,12 +214,25 @@ def get_commit_line_count(
         return cache[raw_path]
 
     norm_path = "/".join(p for p in raw_path.split("/") if p and p != ".")
-    obj_spec = f"{head_ref}:{norm_path}"
-    kind = run_git(repo_root, ["cat-file", "-t", obj_spec], text=True)
-    if kind.returncode != 0 or kind.stdout.strip() != "blob":
+    ls = run_git(repo_root, ["ls-tree", "-z", head_ref, "--", norm_path], text=False)
+    if ls.returncode != 0 or not ls.stdout:
         cache[raw_path] = (None, "file_not_found")
         return cache[raw_path]
 
+    first_entry = ls.stdout.split(b"\x00", 1)[0]
+    meta_part = first_entry.split(b"\t", 1)[0].decode("utf-8", errors="replace").split()
+    if len(meta_part) < 2:
+        cache[raw_path] = (None, "file_not_found")
+        return cache[raw_path]
+    file_mode, obj_type = meta_part[0], meta_part[1]
+    if file_mode == "120000":
+        cache[raw_path] = (None, "symlink_not_allowed")
+        return cache[raw_path]
+    if obj_type != "blob":
+        cache[raw_path] = (None, "file_not_found")
+        return cache[raw_path]
+
+    obj_spec = f"{head_ref}:{norm_path}"
     show = run_git(repo_root, ["show", obj_spec], text=False)
     if show.returncode != 0:
         cache[raw_path] = (None, "file_unreadable")
@@ -204,6 +241,93 @@ def get_commit_line_count(
     total_lines = len(show.stdout.splitlines())
     cache[raw_path] = (total_lines, None)
     return cache[raw_path]
+
+
+def parse_citations(report_text: str) -> List[Dict[str, Any]]:
+    """Extract all file:line and file#Lline citations (including backticked paths with spaces)."""
+    cleaned = FENCED_BLOCK_RE.sub("\n", report_text)
+    cleaned = URL_RE.sub(" ", cleaned)
+
+    citations: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, int, int]] = set()
+    masked_chars = list(cleaned)
+
+    # Pass 1: backticked citations (handles spaces in filenames cleanly)
+    for match in BACKTICK_CITATION_RE.finditer(cleaned):
+        raw_path = match.group("path").strip()
+        sep = match.group("sep")
+        has_l = bool(match.group("lprefix")) or sep.endswith("L")
+        if sep == "#" and not has_l:
+            continue
+        if not looks_like_file_citation(raw_path, has_l):
+            continue
+        start = int(match.group("start"))
+        end_s = match.group("end")
+        end = int(end_s) if end_s is not None else start
+        key = (raw_path, start, end)
+        if key not in seen:
+            seen.add(key)
+            citations.append(
+                {
+                    "raw": match.group(0).strip("`"),
+                    "path": raw_path,
+                    "start": start,
+                    "end": end,
+                    "line_prefix": "",
+                }
+            )
+        for idx in range(match.start(), match.end()):
+            masked_chars[idx] = " "
+
+    remainder = "".join(masked_chars)
+
+    # Pass 2: unbackticked citations
+    for match in PLAIN_CITATION_RE.finditer(remainder):
+        raw_path = match.group("path")
+        sep = match.group("sep")
+        has_l = bool(match.group("lprefix")) or sep == "#L"
+        if not looks_like_file_citation(raw_path, has_l):
+            continue
+        start = int(match.group("start"))
+        end_s = match.group("end")
+        end = int(end_s) if end_s is not None else start
+        line_start = remainder.rfind("\n", 0, match.start()) + 1
+        prefix_text = remainder[line_start : match.start()]
+        key = (raw_path, start, end)
+        if key not in seen:
+            seen.add(key)
+            citations.append(
+                {
+                    "raw": match.group(0),
+                    "path": raw_path,
+                    "start": start,
+                    "end": end,
+                    "line_prefix": prefix_text,
+                }
+            )
+
+    return citations
+
+
+def resolve_spaced_plain_path(
+    raw_path: str,
+    line_prefix: str,
+    lookup_fn: Any,
+) -> Tuple[str, Optional[int], Optional[str]]:
+    """If an unbackticked path wasn't found, check if preceding words form a space-containing repo path."""
+    total_lines, err = lookup_fn(raw_path)
+    if err != "file_not_found" or not line_prefix.endswith(" "):
+        return raw_path, total_lines, err
+
+    tokens = re.findall(r"[\w.@/-]+", line_prefix)
+    # Try prepending up to 3 preceding tokens (e.g., "my file.py" or "src/my dir/a b.py")
+    for k in range(1, min(3, len(tokens)) + 1):
+        candidate = " ".join(tokens[-k:]) + " " + raw_path
+        c_lines, c_err = lookup_fn(candidate)
+        if c_err is None:
+            return candidate, c_lines, None
+
+    return raw_path, total_lines, err
 
 
 def verify_report(
@@ -221,9 +345,9 @@ def verify_report(
     resolved_head: Optional[str] = None
     if mode == "commits":
         validate_git_ref(head, "head")
-        rev = run_git(repo_root, ["rev-parse", "--verify", head], text=True)
+        rev = run_git(repo_root, ["rev-parse", "--verify", f"{head}^{{commit}}"], text=True)
         if rev.returncode != 0:
-            raise ValueError(f"Git head ref not found: {head}")
+            raise ValueError(f"Git head commit ref not found: {head}")
         resolved_head = rev.stdout.strip()
 
     citations = parse_citations(report_text)
@@ -231,22 +355,26 @@ def verify_report(
     errors: List[Dict[str, Any]] = []
     valid_count = 0
 
+    def lookup(p: str) -> Tuple[Optional[int], Optional[str]]:
+        if mode == "worktree":
+            return get_worktree_line_count(repo_root, p, cache)
+        assert resolved_head is not None
+        return get_commit_line_count(repo_root, resolved_head, p, cache)
+
     for cite in citations:
         raw_path = cite["path"]
         start = cite["start"]
         end = cite["end"]
 
-        if mode == "worktree":
-            total_lines, err = get_worktree_line_count(repo_root, raw_path, cache)
-        else:
-            assert resolved_head is not None
-            total_lines, err = get_commit_line_count(repo_root, resolved_head, raw_path, cache)
+        resolved_path, total_lines, err = resolve_spaced_plain_path(
+            raw_path, cite.get("line_prefix", ""), lookup
+        )
 
         if err is not None:
             errors.append(
                 {
                     "citation": cite["raw"],
-                    "path": raw_path,
+                    "path": resolved_path,
                     "start": start,
                     "end": end,
                     "reason": err,
@@ -259,7 +387,7 @@ def verify_report(
             errors.append(
                 {
                     "citation": cite["raw"],
-                    "path": raw_path,
+                    "path": resolved_path,
                     "start": start,
                     "end": end,
                     "total_lines": total_lines,
@@ -269,6 +397,17 @@ def verify_report(
             continue
 
         valid_count += 1
+
+    if len(citations) == 0 and has_unreferenced_findings(report_text):
+        errors.append(
+            {
+                "citation": "",
+                "path": "",
+                "start": 0,
+                "end": 0,
+                "reason": "no_citations_in_findings_report",
+            }
+        )
 
     return {
         "ok": len(errors) == 0,

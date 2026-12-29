@@ -10,7 +10,7 @@ DiffProof 将确定性的脏活（范围采集、快照哈希、跨文件 1-hop 
 ## 核心差异化（3 大卖点）
 
 1. **零依赖确定性预筛 + 后置行号核验**  
-   无需 MCP 服务器、无需编译 Tree-sitter、无需安装任何第三方 Python 包。纯 Python 3.9+ 标准库脚本在 `<1 秒` 内输出确定性 `snapshot_sha`、风险分级、diff 外的 1-hop 调用方、关联测试、已配置 Linter 与高危 Sink 热点；出稿前由 `verify_report.py` 100% 校验每一处 `file:line` 真实存在，彻底压灭行号幻觉。
+   无需 MCP 服务器、无需编译 Tree-sitter、无需安装任何第三方 Python 包。纯 Python 3.9+ 标准库脚本在 `<1 秒` 内输出统一 `snapshot_sha`、风险分级、diff 外的 1-hop 调用方、关联测试、已配置 Linter 与高危 Sink 热点（含未跟踪符号链接拦截、1 MiB 单文件上限与密钥脱敏）；出稿前由 `verify_report.py` 校验每处 `file:line` / `file#Lline` 引用路径存在、位于仓库根内且行号不越界，并拦截无引用的发现报告。
 2. **一等公民：修复后增量防回归复审（`Re-Review Mode`）**  
    绝大多数开源 Review Skill 只管第一轮审查。DiffProof 原生内置增量复审协议（`references/re-review-protocol.md`），用 4 态核销旧问题（`FIXED` / `PARTIAL` / `STILL_OPEN` / `WONTFIX`，改了一半依旧阻断），**专猎修复补丁引入的新回归**（边界条件破坏、漏改同类调用方、改弱测试凑绿），并严格隔离 Out-of-Scope 存量代码防止评审死循环。
 3. **可复现四象限评测基准（`evals/`）+ 四零安全契约**  
@@ -25,9 +25,9 @@ DiffProof 严格遵守 **四零安全契约**：**零外部依赖 · 零网络�
 | 组件 | 读取内容 | 写入 / 修改 | 网络 / 遥测 | 外部依赖 |
 |---|---|---|---|---|
 | `skills/diffproof/SKILL.md` 与 `references/` | 审校流程与按需加载的参考文档（每次仅读 1–4 份；`SKILL.md < 12 KB`） | 无 | 无 | 无 |
-| `scripts/diff_triage.py` | 目标仓库 `git diff`、`git ls-files`、`rg` 或 `git grep`、根目录 Linter 配置 | 无（**严格只读**） | 无 | Python 3.9+ 标准库 + `git` |
-| `scripts/sink_prescan.py` | Diff 新增/修改行及被删鉴权守卫行（单行截断 500 字符防 ReDoS） | 无（**严格只读**） | 无 | Python 3.9+ 标准库 + `git` |
-| `scripts/verify_report.py` | 草稿报告 + 目标仓库文件（`realpath` 严格限定在仓库根内）或 `git show <head>:<path>` | 无（**严格只读**） | 无 | Python 3.9+ 标准库 + `git` |
+| `scripts/diff_triage.py` | 目标仓库 `git diff`、`git ls-files`、`rg --no-config` 或 `git grep`、根目录 Linter 配置（跳过未跟踪 symlink，单文件上限 1 MiB） | 无（**严格只读**） | 无 | Python 3.9+ 标准库 + `git` |
+| `scripts/sink_prescan.py` | Diff 新增/修改行及被删鉴权守卫行（单行截断 500 字符防 ReDoS，跳过未跟踪 symlink，`secret_literal` 脱敏输出） | 无（**严格只读**） | 无 | Python 3.9+ 标准库 + `git` |
+| `scripts/verify_report.py` | 草稿报告 + 目标仓库文件（`realpath` 严格限定在仓库根内，拦截 `.git` 与 symlink）或 `git ls-tree` / `git show <head>:<path>` | 无（**严格只读**） | 无 | Python 3.9+ 标准库 + `git` |
 | `evals/grade_eval.py` | `evals/SUITE.json`、夹具 `snapshot/` 目录及待评分报告文件 | 无 | 无 | Python 3.9+ 标准库 |
 
 所有子进程均使用参数列表调用（严禁 `shell=True`），严格拒绝 `-` 开头的 Git 选项注入，并阻止 `../../` 路径穿越与符号链接越狱。
@@ -98,13 +98,13 @@ cp -R /tmp/diffproof/skills/diffproof .agents/skills/diffproof
 ### 独立运行确定性脚本
 
 ```bash
-# 1. 对工作区做前置分诊（或 --mode commits --base main --head HEAD）
+# 1. 对工作区做前置分诊（PR 三点语义使用 --mode commits --base main --head HEAD --merge-base）
 python3 skills/diffproof/scripts/diff_triage.py --repo . --mode worktree
 
 # 2. 对 diff 新增危险 Sink 与被删鉴权守卫做预扫描（只筛不判）
 python3 skills/diffproof/scripts/sink_prescan.py --repo . --mode worktree
 
-# 3. 核验报告中每一处 file:line 行号引用的真实性
+# 3. 核验报告中每处 file:line / file#Lline 引用的路径与行号范围
 python3 skills/diffproof/scripts/verify_report.py --repo . --mode worktree --report-file draft.md
 ```
 
@@ -116,6 +116,7 @@ python3 skills/diffproof/scripts/verify_report.py --repo . --mode worktree --rep
 diffproof/
 ├── .agents/plugins/marketplace.json
 ├── .claude-plugin/{marketplace.json,plugin.json}
+├── .codex-plugin/plugin.json
 ├── skills/diffproof/
 │   ├── SKILL.md                          # 精悍主入口（严格 < 12 KB）
 │   ├── scripts/                          # 零依赖 Python 3.9+ 标准库脚本

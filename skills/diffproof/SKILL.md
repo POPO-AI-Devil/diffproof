@@ -45,12 +45,13 @@ Run the bundled zero-dependency scripts from the **target repository root** (rep
 ```bash
 python3 "<SKILL_DIR>/scripts/diff_triage.py" --repo . --mode worktree
 python3 "<SKILL_DIR>/scripts/sink_prescan.py" --repo . --mode worktree
-# Or for a commit range:
-python3 "<SKILL_DIR>/scripts/diff_triage.py" --repo . --mode commits --base <BASE> --head <HEAD>
-python3 "<SKILL_DIR>/scripts/sink_prescan.py" --repo . --mode commits --base <BASE> --head <HEAD>
+# Or for a PR / branch review (use --merge-base for GitHub three-dot semantics):
+python3 "<SKILL_DIR>/scripts/diff_triage.py" --repo . --mode commits --base <BASE> --head <HEAD> --merge-base
+python3 "<SKILL_DIR>/scripts/sink_prescan.py" --repo . --mode commits --base <BASE> --head <HEAD> --merge-base
 ```
 
-Inspect the JSON output: `snapshot_sha`, `risk_tier`, `risk_reasons`, `changed_files`, `changed_symbols`, `callers_1hop`, `related_tests`, `detected_linters`, `recommended_references`, and `hits`.
+Inspect the JSON output: `snapshot_sha` (identical across both scripts for the same snapshot), `degraded`, `truncated`, `risk_tier`, `risk_reasons`, `changed_files`, `changed_symbols`, `callers_1hop`, `related_tests`, `detected_linters`, `recommended_references`, and `hits`.
+- If `degraded` is `true` or `truncated` is `true`, record it explicitly in `Method` / `Not Checked` and inspect the full diff directly.
 - If the diff is empty or strictly formatting/comments/docs with zero runtime behavior change, confirm briefly and stop.
 - Remember: `sink_prescan.py` **filters, never decides**. Every hit requires semantic verification, and zero hits does NOT mean bug-free.
 

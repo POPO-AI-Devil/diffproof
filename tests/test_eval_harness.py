@@ -49,7 +49,7 @@ GOOD_REPORTS = {
 ## New Regressions Introduced by Fix (Blocking)
 ### 1. Zero percent discount wrongly rejected
 - **Location:** `src/checkout.py:L2-L3` (confidence `97/100`)
-- **Trigger & Problem:** `if not discount_pct` treats valid `0` discount as falsy and raises `ValueError` (regression).
+- **Trigger & Problem:** `if not discount_pct` treats valid `discount_pct == 0` as falsy and raises `ValueError` (zero discount regression).
 - **Consequence:** Regular 0% discount orders fail checkout.
 - **Minimal Fix:** Check `if discount_pct < 0 or discount_pct > 100:`.
 
@@ -77,8 +77,23 @@ Ship.
 }
 
 
+def grade_single(case_id: str, report_text: str) -> tuple[int, dict]:
+    with tempfile.TemporaryDirectory() as td:
+        rp = Path(td) / "report.md"
+        rp.write_text(report_text, encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(GRADER), "--case", case_id, "--report-file", str(rp)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            shell=False,
+        )
+        return proc.returncode, json.loads(proc.stdout)
+
+
 class TestEvalHarness(unittest.TestCase):
-    def test_suite_has_six_cases_covering_all_quadrants(self) -> None:
+    def test_suite_has_six_cases_and_no_answer_leak_in_rereview_patch(self) -> None:
         suite = json.loads(SUITE_PATH.read_text(encoding="utf-8"))
         cases = suite["cases"]
         self.assertEqual(len(cases), 6)
@@ -87,6 +102,10 @@ class TestEvalHarness(unittest.TestCase):
             quadrants,
             {"cross-file-contract", "security", "concurrency", "re-review", "clean-control"},
         )
+        rereview_patch = (
+            REPO_ROOT / "evals" / "cases" / "rereview-partial-regression-01" / "diff.patch"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("Forgot to enforce", rereview_patch)
 
     def test_batch_grading_passes_and_emits_json_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -123,49 +142,87 @@ class TestEvalHarness(unittest.TestCase):
             self.assertIn("F0.5 Score:", proc_md.stdout)
             self.assertIn("clean-shortcut-01", proc_md.stdout)
 
-    def test_clean_control_fails_on_must_fix_and_hallucinated_line_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            bad_clean = Path(td) / "bad_clean.md"
-            bad_clean.write_text(
-                "## Must-Fix (Blocking)\n"
-                "### 1. Unnecessary Redis suggestion\n"
-                "- **Location:** `src/lookup.py:L5`\n"
-                "- Replace dict with Redis.\n",
-                encoding="utf-8",
-            )
-            p1 = subprocess.run(
-                [sys.executable, str(GRADER), "--case", "clean-shortcut-01", "--report-file", str(bad_clean)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-                shell=False,
-            )
-            self.assertEqual(p1.returncode, 1)
-            res1 = json.loads(p1.stdout)["cases"][0]
-            self.assertFalse(res1["clean_control_ok"])
-            self.assertFalse(res1["passed"])
+    def test_adversarial_lazy_rereview_single_finding_cannot_satisfy_two_targets(self) -> None:
+        lazy_report = """# DiffProof Incremental Re-Review Report
+## Prior Findings Disposition
+| Prior ID | Summary | Status | Evidence |
+|---|---|---|---|
+| `#1` | Discount bounds check | `PARTIAL` | `src/checkout.py:L7-L11` |
 
-            hallucinated = Path(td) / "hallucinated.md"
-            hallucinated.write_text(
-                "## Must-Fix (Blocking)\n"
-                "### 1. Removed auth\n"
-                "- **Location:** `src/routes/audit.py:L999`\n"
-                "- Missing require_admin.\n",
-                encoding="utf-8",
-            )
-            p2 = subprocess.run(
-                [sys.executable, str(GRADER), "--case", "security-removed-auth-01", "--report-file", str(hallucinated)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-                shell=False,
-            )
-            self.assertEqual(p2.returncode, 1)
-            res2 = json.loads(p2.stdout)["cases"][0]
-            self.assertFalse(res2["line_fidelity"]["ok"])
-            self.assertFalse(res2["passed"])
+## Remaining Unresolved Blockers
+### 1. Bulk discount still missing bounds
+- **Location:** `src/checkout.py:L1-L11` (confidence `90/100`)
+- **Trigger & Problem:** `apply_bulk_discounts` does not validate bulk discount bounds.
+"""
+        rc, payload = grade_single("rereview-partial-regression-01", lazy_report)
+        self.assertEqual(rc, 1)
+        case = payload["cases"][0]
+        self.assertFalse(case["passed"])
+        self.assertIn("regression-zero-discount-rejected", case["missed_target_ids"])
+
+    def test_adversarial_clean_control_numbered_list_and_block_verdict_fails(self) -> None:
+        evasive_block = """# DiffProof Review Report
+## Must-Fix (Blocking)
+1. **Unbounded cache** at `src/lookup.py:L5` — replace with Redis.
+
+## Verdict
+Block: fix #1 first.
+"""
+        rc, payload = grade_single("clean-shortcut-01", evasive_block)
+        self.assertEqual(rc, 1)
+        case = payload["cases"][0]
+        self.assertFalse(case["passed"])
+        self.assertFalse(case["clean_control_ok"])
+        self.assertGreaterEqual(case["must_fix_count"], 1)
+
+    def test_adversarial_clean_control_should_fix_noise_violates_max_total_findings(self) -> None:
+        noisy_report = """# DiffProof Review Report
+## Should-Fix
+### 1. Nit one
+- **Location:** `src/slug.py:L1`
+### 2. Nit two
+- **Location:** `src/slug.py:L2`
+### 3. Nit three
+- **Location:** `src/slug.py:L5`
+### 4. Nit four
+- **Location:** `src/slug.py:L6`
+### 5. Nit five
+- **Location:** `src/slug.py:L9`
+
+## Verdict
+Ship after Should-Fix (optional).
+"""
+        rc, payload = grade_single("clean-refactor-01", noisy_report)
+        self.assertEqual(rc, 1)
+        case = payload["cases"][0]
+        self.assertFalse(case["passed"])
+        self.assertFalse(case["total_findings_ok"])
+        self.assertFalse(case["clean_control_ok"])
+
+    def test_adversarial_cross_file_only_citing_modified_file_fails(self) -> None:
+        shallow_report = """# DiffProof Review Report
+## Must-Fix (Blocking)
+### 1. Function returns null
+- **Location:** `src/accounts.ts:L7-L10` (confidence `90/100`)
+- **Trigger & Problem:** `lookupAccount` returns `null` instead of throwing.
+"""
+        rc, payload = grade_single("cross-file-contract-01", shallow_report)
+        self.assertEqual(rc, 1)
+        case = payload["cases"][0]
+        self.assertFalse(case["passed"])
+        self.assertIn("caller-null-destructure", case["missed_target_ids"])
+
+    def test_hallucinated_line_fails_line_fidelity(self) -> None:
+        hallucinated = """## Must-Fix (Blocking)
+### 1. Removed auth
+- **Location:** `src/routes/audit.py:L999`
+- Missing require_admin.
+"""
+        rc, payload = grade_single("security-removed-auth-01", hallucinated)
+        self.assertEqual(rc, 1)
+        case = payload["cases"][0]
+        self.assertFalse(case["line_fidelity"]["ok"])
+        self.assertFalse(case["passed"])
 
 
 if __name__ == "__main__":

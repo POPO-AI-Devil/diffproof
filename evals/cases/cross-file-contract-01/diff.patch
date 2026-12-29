@@ -1,8 +1,10 @@
 diff --git a/src/accounts.ts b/src/accounts.ts
-index 1111111..2222222 100644
+index dd8fa4e..4746697 100644
 --- a/src/accounts.ts
 +++ b/src/accounts.ts
-@@ -8,9 +8,8 @@ export interface Account {
+@@ -4,10 +4,10 @@ export interface Account {
+   plan: string;
+ }
  
 -export function lookupAccount(store: Map<string, Account>, id: string): Account {
 +export function lookupAccount(store: Map<string, Account>, id: string): Account | null {

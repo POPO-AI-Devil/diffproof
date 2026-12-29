@@ -10,7 +10,7 @@ DiffProof separates deterministic grunt work (diff scoping, snapshot hashing, 1-
 ## Why DiffProof? (3 Core Differentiators)
 
 1. **Zero-Dependency Pre-Triage + Post-Review Line Verification**  
-   No MCP server, no Tree-sitter build, no third-party Python packages. Pure Python 3.9+ stdlib scripts compute a deterministic `snapshot_sha`, risk tier, 1-hop callers outside the diff, related tests, detected linters, and risky sink hits in `<1s`, then verify every `file:line` citation via `verify_report.py` before the final report is emitted.
+   No MCP server, no Tree-sitter build, no third-party Python packages. Pure Python 3.9+ stdlib scripts compute a unified `snapshot_sha`, risk tier, 1-hop callers outside the diff, related tests, detected linters, and risky sink hits (with secret redaction and symlink/size guards) in `<1s`, then verify via `verify_report.py` that every cited `file:line` / `file#Lline` path exists inside the repository root, line numbers are within bounds, and finding reports cannot pass with zero citations.
 2. **First-Class Post-Fix Incremental Re-Review (`Re-Review Mode`)**  
    Most review skills only handle Round 1. DiffProof ships a dedicated incremental re-review protocol (`references/re-review-protocol.md`) that tracks prior findings across 4 states (`FIXED`, `PARTIAL`, `STILL_OPEN`, `WONTFIX`), specifically hunts **regressions introduced by the fix patch** (e.g., broken boundaries, unpatched sibling callers, weakened tests), and isolates untouched legacy code to stop infinite review loops.
 3. **Reproducible Four-Quadrant Eval Harness + Four-Zero Security Contract**  
@@ -25,9 +25,9 @@ DiffProof adheres to a strict **Four-Zero Security Contract**: **Zero external d
 | Component | Reads | Writes / Modifies | Network / Telemetry | External Deps |
 |---|---|---|---|---|
 | `skills/diffproof/SKILL.md` & `references/` | Prompt instructions & on-demand checklists (loaded 1–4 files at a time; `SKILL.md` `< 12 KB`) | None | None | None |
-| `scripts/diff_triage.py` | Target git repo (`git diff`, `git ls-files`, `rg` or `git grep`, root linter configs) | None (**strictly read-only**) | None | Python 3.9+ stdlib + `git` |
-| `scripts/sink_prescan.py` | Unified diff added lines & deleted guard lines (capped at 500 chars/line against ReDoS) | None (**strictly read-only**) | None | Python 3.9+ stdlib + `git` |
-| `scripts/verify_report.py` | Report text + target repo files (`realpath` confined to repo root) or `git show <head>:<path>` | None (**strictly read-only**) | None | Python 3.9+ stdlib + `git` |
+| `scripts/diff_triage.py` | Target git repo (`git diff`, `git ls-files`, `rg --no-config` or `git grep`, root linter configs; skips untracked symlinks, 1 MiB file cap) | None (**strictly read-only**) | None | Python 3.9+ stdlib + `git` |
+| `scripts/sink_prescan.py` | Unified diff added lines & deleted guard lines (500 chars/line cap, skips untracked symlinks, redacts `secret_literal` snippets) | None (**strictly read-only**) | None | Python 3.9+ stdlib + `git` |
+| `scripts/verify_report.py` | Report text + target repo files (`realpath` confined to repo root, blocks `.git` and symlinks) or `git ls-tree` / `git show <head>:<path>` | None (**strictly read-only**) | None | Python 3.9+ stdlib + `git` |
 | `evals/grade_eval.py` | `evals/SUITE.json`, fixture `snapshot/` dirs, and supplied report files | None | None | Python 3.9+ stdlib |
 
 All subprocess calls use explicit argument arrays (`shell=False`), validate refs against leading `-` option injection, and enforce repository-root path containment.
@@ -98,13 +98,13 @@ cp -R /tmp/diffproof/skills/diffproof .agents/skills/diffproof
 ### Running Deterministic Scripts Standalone
 
 ```bash
-# 1. Pre-triage uncommitted worktree (or --mode commits --base main --head HEAD)
+# 1. Pre-triage uncommitted worktree (or PR branch via --mode commits --base main --head HEAD --merge-base)
 python3 skills/diffproof/scripts/diff_triage.py --repo . --mode worktree
 
 # 2. Pre-scan added sinks & removed auth/validation guards (filters, never decides)
 python3 skills/diffproof/scripts/sink_prescan.py --repo . --mode worktree
 
-# 3. Verify every file:line citation in a draft review report
+# 3. Verify every cited file:line / file#Lline path and line range in a draft review report
 python3 skills/diffproof/scripts/verify_report.py --repo . --mode worktree --report-file draft.md
 ```
 
@@ -116,6 +116,7 @@ python3 skills/diffproof/scripts/verify_report.py --repo . --mode worktree --rep
 diffproof/
 ├── .agents/plugins/marketplace.json
 ├── .claude-plugin/{marketplace.json,plugin.json}
+├── .codex-plugin/plugin.json
 ├── skills/diffproof/
 │   ├── SKILL.md                          # Lean core workflow (< 12 KB)
 │   ├── scripts/                          # Zero-dep Python 3.9+ stdlib scripts

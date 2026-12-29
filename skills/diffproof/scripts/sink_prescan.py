@@ -2,8 +2,9 @@
 """DiffProof deterministic sink & removed-guard pre-scanner (Python 3.9+ stdlib only).
 
 Scans ONLY added/modified lines and deleted auth/validation guard lines in the
-target diff, enforcing a per-line character limit and linear-safe regexes to
-prevent ReDoS. Strictly read-only; filters candidates and never decides alone.
+target diff, enforcing a per-line character limit, total scan cap, secret redaction,
+and linear-safe regexes to prevent ReDoS. Strictly read-only; filters candidates
+and never decides alone.
 """
 
 from __future__ import annotations
@@ -21,6 +22,31 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 DISCLAIMER = "pre-scan only: filters, never decides; zero hits does NOT mean bug-free"
 DOC_EXTENSIONS = frozenset({".md", ".mdx", ".txt", ".rst", ".adoc"})
+MAX_UNTRACKED_BYTES = 1024 * 1024  # 1 MiB cap per untracked file
+MAX_SCAN_LINES = 50000
+
+SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "color.ui=never",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "core.fsmonitor=false",
+)
+
+SAFE_DIFF_FLAGS: Tuple[str, ...] = (
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+)
+
+STRIPPED_GIT_ENV_VARS = frozenset({"GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS"})
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -84,6 +110,13 @@ SECRET_PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 
+SECRET_TOKEN_REDACT_RE = re.compile(
+    r"(?:-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{20,64}\b|\bAKIA[0-9A-Z]{16}\b|\bsk-[A-Za-z0-9_-]{20,64}\b)"
+)
+SECRET_ASSIGN_REDACT_RE = re.compile(
+    r"(\b(?:api_key|secret_key|private_key|access_token|auth_token|db_password|password)\s*[:=]\s*[\"'])([A-Za-z0-9+/=._!@#$%^&*-]{12,128})([\"'])"
+)
+
 # Guard patterns checked specifically on DELETED lines.
 REMOVED_GUARD_RE = re.compile(
     r"(?:\b(?:require_auth|require_login|require_admin|require_role|check_auth|check_permission|verify_token|verify_signature|verify_csrf|authorize|ensure_auth|ensure_authenticated|is_authenticated|is_admin|has_permission|has_role|validate_token|validate_session|validate_input|rate_limit|csrf_protect)\b|\b(?:PermissionError|Unauthorized|Forbidden|HTTPException)\b|\babort\s*\(\s*40[13]\b|\bstatus\s*(?:==|=|:)\s*40[13]\b)",
@@ -93,6 +126,21 @@ REMOVED_GUARD_RE = re.compile(
 COMMENT_ONLY_RE = re.compile(r"^\s*(?:#|//|/\*|\*|--)")
 PY_EXCEPT_HEADER_RE = re.compile(r"^\s*except(?:\s+[A-Za-z_][A-Za-z0-9_.,\s]{0,60})?:\s*$")
 PY_PASS_ONLY_RE = re.compile(r"^\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
+
+
+def sanitized_env() -> Dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in STRIPPED_GIT_ENV_VARS}
+
+
+def redact_secret_snippet(snippet: str) -> str:
+    """Keep at most the first 4 chars of secret values followed by ****."""
+    redacted = SECRET_ASSIGN_REDACT_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)[:4]}****{m.group(3)}", snippet
+    )
+    redacted = SECRET_TOKEN_REDACT_RE.sub(
+        lambda m: f"{m.group(0)[:4]}****", redacted
+    )
+    return redacted[:160]
 
 
 def validate_git_ref(ref: str, label: str) -> str:
@@ -106,10 +154,11 @@ def validate_git_ref(ref: str, label: str) -> str:
 def run_git(
     repo: str, args: Sequence[str], *, check: bool = True, text: bool = False
 ) -> subprocess.CompletedProcess[Any]:
-    cmd = ["git", "-c", "core.quotepath=false", *args]
+    cmd = ["git", *SAFE_GIT_CONFIG_FLAGS, *args]
     return subprocess.run(
         cmd,
         cwd=repo,
+        env=sanitized_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=text,
@@ -119,14 +168,14 @@ def run_git(
 
 
 def has_head_commit(repo: str) -> bool:
-    return run_git(repo, ["rev-parse", "--verify", "HEAD"], check=False).returncode == 0
+    return run_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], check=False).returncode == 0
 
 
-def resolve_ref(repo: str, ref: str) -> str:
-    validate_git_ref(ref, "git")
-    proc = run_git(repo, ["rev-parse", "--verify", ref], check=False, text=True)
+def resolve_commit_ref(repo: str, ref: str, label: str = "git") -> str:
+    validate_git_ref(ref, label)
+    proc = run_git(repo, ["rev-parse", "--verify", f"{ref}^{{commit}}"], check=False, text=True)
     if proc.returncode != 0:
-        raise ValueError(f"Git ref not found: {ref}")
+        raise ValueError(f"Git commit ref not found: {ref}")
     return proc.stdout.strip()
 
 
@@ -143,68 +192,271 @@ def list_untracked_files(repo: str) -> List[str]:
     ]
 
 
+def parse_z_numstat(raw: bytes) -> Dict[str, Tuple[int, int]]:
+    result: Dict[str, Tuple[int, int]] = {}
+    tokens = raw.split(b"\x00")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        parts = tok.split(b"\t")
+        if len(parts) < 3:
+            i += 1
+            continue
+        add_s = parts[0].decode("utf-8", errors="replace")
+        del_s = parts[1].decode("utf-8", errors="replace")
+        added = int(add_s) if add_s.isdigit() else 0
+        deleted = int(del_s) if del_s.isdigit() else 0
+        path_bytes = parts[2]
+        if path_bytes == b"":
+            if i + 2 < len(tokens):
+                new_path = tokens[i + 2].decode("utf-8", errors="surrogateescape")
+                result[new_path] = (added, deleted)
+                i += 3
+                continue
+        path = path_bytes.decode("utf-8", errors="surrogateescape")
+        result[path] = (added, deleted)
+        i += 1
+    return result
+
+
+def parse_z_name_status(raw: bytes) -> Dict[str, str]:
+    statuses: Dict[str, str] = {}
+    tokens = raw.split(b"\x00")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        status_str = tok.decode("utf-8", errors="replace")
+        code = status_str[0]
+        if code in ("R", "C"):
+            if i + 2 < len(tokens):
+                new_path = tokens[i + 2].decode("utf-8", errors="surrogateescape")
+                statuses[new_path] = code
+                i += 3
+                continue
+        else:
+            if i + 1 < len(tokens):
+                path = tokens[i + 1].decode("utf-8", errors="surrogateescape")
+                statuses[path] = code
+                i += 2
+                continue
+        i += 1
+    return statuses
+
+
+def safe_read_untracked(repo_root: str, rel: str) -> Tuple[Optional[bytes], bool, bool]:
+    """Read untracked file strictly within repo_root, skipping symlinks and capping at 1 MiB."""
+    joined = os.path.join(repo_root, rel)
+    if os.path.islink(joined):
+        return None, False, True
+    resolved = os.path.realpath(joined)
+    try:
+        in_repo = os.path.commonpath([repo_root, resolved]) == repo_root and resolved != repo_root
+    except ValueError:
+        in_repo = False
+    if not in_repo or not os.path.isfile(resolved):
+        return None, False, True
+    try:
+        with open(resolved, "rb") as fh:
+            data = fh.read(MAX_UNTRACKED_BYTES + 1)
+    except OSError:
+        return None, False, False
+    truncated = len(data) > MAX_UNTRACKED_BYTES
+    if truncated:
+        data = data[:MAX_UNTRACKED_BYTES]
+    return data, truncated, False
+
+
+def compute_snapshot_sha(
+    repo: str,
+    mode: str,
+    resolved_base: str,
+    resolved_head: str,
+    changed_files: Sequence[Dict[str, Any]],
+) -> str:
+    """Deterministic SHA-256 aligned identically with diff_triage.py."""
+    h = hashlib.sha256()
+    h.update(f"v1\nmode={mode}\nbase={resolved_base}\nhead={resolved_head}\n".encode("utf-8"))
+    repo_root = os.path.realpath(repo)
+    for item in sorted(changed_files, key=lambda x: x["path"]):
+        rel = item["path"]
+        h.update(f"\nFILE:{rel}:{item['status']}\n".encode("utf-8", errors="surrogateescape"))
+        if item["status"] == "D":
+            h.update(b"<DELETED>")
+            continue
+        if mode == "worktree":
+            joined = os.path.join(repo_root, rel)
+            if os.path.islink(joined):
+                h.update(b"<SYMLINK>")
+                continue
+            candidate = os.path.realpath(joined)
+            try:
+                in_repo = os.path.commonpath([repo_root, candidate]) == repo_root and candidate != repo_root
+            except ValueError:
+                in_repo = False
+            if in_repo and os.path.isfile(candidate):
+                try:
+                    with open(candidate, "rb") as fh:
+                        h.update(fh.read(MAX_UNTRACKED_BYTES))
+                except OSError:
+                    h.update(b"<UNREADABLE>")
+        else:
+            blob = run_git(
+                repo,
+                ["rev-parse", "--verify", f"{resolved_head}:{rel}"],
+                check=False,
+                text=False,
+            )
+            h.update(blob.stdout.strip() if blob.returncode == 0 else b"<MISSING>")
+    return h.hexdigest()
+
+
 def collect_zero_context_diff(
-    repo: str, mode: str, base: Optional[str], head: Optional[str]
-) -> Tuple[str, str, str]:
-    """Return (resolved_base, resolved_head, unified_u0_diff)."""
+    repo: str,
+    mode: str,
+    base: Optional[str],
+    head: Optional[str],
+    *,
+    merge_base: bool = False,
+) -> Tuple[str, str, List[Dict[str, Any]], str, bool]:
+    """Return (resolved_base, resolved_head, changed_files, unified_u0_diff, truncated)."""
+    truncated = False
     if mode == "worktree":
         if has_head_commit(repo):
             base_ref = "HEAD"
-            resolved_base = resolve_ref(repo, "HEAD")
+            resolved_base = resolve_commit_ref(repo, "HEAD", "base")
         else:
             base_ref = EMPTY_TREE_SHA
             resolved_base = EMPTY_TREE_SHA
         resolved_head = "WORKTREE"
-        diff_proc = run_git(repo, ["diff", "--unified=0", base_ref, "--"], text=False)
+        num_proc = run_git(
+            repo, ["diff", *SAFE_DIFF_FLAGS, "--numstat", "-z", base_ref, "--"], text=False
+        )
+        stat_proc = run_git(
+            repo, ["diff", *SAFE_DIFF_FLAGS, "--name-status", "-z", base_ref, "--"], text=False
+        )
+        diff_proc = run_git(
+            repo, ["diff", *SAFE_DIFF_FLAGS, "--unified=0", base_ref, "--"], text=False
+        )
+
+        numstat = parse_z_numstat(num_proc.stdout)
+        statuses = parse_z_name_status(stat_proc.stdout)
         diff_text = diff_proc.stdout.decode("utf-8", errors="replace")
 
-        repo_root = Path(repo)
+        changed_files: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for path in sorted(set(numstat.keys()) | set(statuses.keys())):
+            added, deleted = numstat.get(path, (0, 0))
+            changed_files.append(
+                {
+                    "path": path,
+                    "status": statuses.get(path, "M"),
+                    "added": added,
+                    "deleted": deleted,
+                }
+            )
+            seen.add(path)
+
+        repo_root = os.path.realpath(repo)
         extra: List[str] = []
         for rel in sorted(list_untracked_files(repo)):
-            full = repo_root / rel
-            if not full.is_file():
+            if rel in seen:
                 continue
-            try:
-                raw = full.read_bytes()
-            except OSError:
+            raw, file_trunc, skipped = safe_read_untracked(repo_root, rel)
+            if skipped or raw is None:
                 continue
-            if b"\x00" in raw[:4096]:
-                continue
-            lines = raw.decode("utf-8", errors="replace").splitlines()
-            if not lines:
-                continue
-            body = "\n".join(f"+{ln}" for ln in lines)
-            extra.append(f"diff --git a/{rel} b/{rel}\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n{body}\n")
+            if file_trunc:
+                truncated = True
+            is_binary = b"\x00" in raw[:4096]
+            lines = [] if is_binary else raw.decode("utf-8", errors="replace").splitlines()
+            changed_files.append(
+                {
+                    "path": rel,
+                    "status": "U",
+                    "added": len(lines),
+                    "deleted": 0,
+                }
+            )
+            if not is_binary and lines:
+                body = "\n".join(f"+{ln}" for ln in lines)
+                extra.append(
+                    f"diff --git a/{rel} b/{rel}\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n{body}\n"
+                )
         if extra:
             diff_text = diff_text + "\n" + "\n".join(extra)
-        return resolved_base, resolved_head, diff_text
+        return resolved_base, resolved_head, changed_files, diff_text, truncated
 
     head_ref = validate_git_ref(head or "HEAD", "head")
-    resolved_head = resolve_ref(repo, head_ref)
+    resolved_head = resolve_commit_ref(repo, head_ref, "head")
     if base:
         base_ref = validate_git_ref(base, "base")
-        resolved_base = resolve_ref(repo, base_ref)
+        resolved_base = resolve_commit_ref(repo, base_ref, "base")
+        if merge_base:
+            mb = run_git(repo, ["merge-base", resolved_base, resolved_head], check=False, text=True)
+            if mb.returncode != 0 or not mb.stdout.strip():
+                raise ValueError(f"Failed to compute merge-base for {base} and {head or 'HEAD'}")
+            resolved_base = mb.stdout.strip()
     else:
-        parent = run_git(repo, ["rev-parse", "--verify", f"{resolved_head}^"], check=False, text=True)
+        parent = run_git(
+            repo, ["rev-parse", "--verify", f"{resolved_head}^^{{commit}}"], check=False, text=True
+        )
         resolved_base = parent.stdout.strip() if parent.returncode == 0 else EMPTY_TREE_SHA
 
-    diff_proc = run_git(
-        repo, ["diff", "--unified=0", resolved_base, resolved_head, "--"], text=False
+    num_proc = run_git(
+        repo,
+        ["diff", *SAFE_DIFF_FLAGS, "--numstat", "-z", resolved_base, resolved_head, "--"],
+        text=False,
     )
-    return resolved_base, resolved_head, diff_proc.stdout.decode("utf-8", errors="replace")
+    stat_proc = run_git(
+        repo,
+        ["diff", *SAFE_DIFF_FLAGS, "--name-status", "-z", resolved_base, resolved_head, "--"],
+        text=False,
+    )
+    diff_proc = run_git(
+        repo,
+        ["diff", *SAFE_DIFF_FLAGS, "--unified=0", resolved_base, resolved_head, "--"],
+        text=False,
+    )
+    numstat = parse_z_numstat(num_proc.stdout)
+    statuses = parse_z_name_status(stat_proc.stdout)
+    changed_files = [
+        {
+            "path": path,
+            "status": statuses.get(path, "M"),
+            "added": numstat.get(path, (0, 0))[0],
+            "deleted": numstat.get(path, (0, 0))[1],
+        }
+        for path in sorted(set(numstat.keys()) | set(statuses.keys()))
+    ]
+    return (
+        resolved_base,
+        resolved_head,
+        changed_files,
+        diff_proc.stdout.decode("utf-8", errors="replace"),
+        truncated,
+    )
 
 
 def scan_diff(
-    diff_text: str, *, max_line_len: int = 500, max_hits: int = 100
-) -> Tuple[int, List[Dict[str, Any]]]:
-    """Scan added lines and deleted guard lines; return (scanned_file_count, hits)."""
+    diff_text: str,
+    *,
+    max_line_len: int = 500,
+    max_hits: int = 100,
+    max_scan_lines: int = MAX_SCAN_LINES,
+) -> Tuple[int, List[Dict[str, Any]], bool]:
+    """Scan added lines and deleted guard lines; return (scanned_file_count, hits, truncated)."""
     hits: List[Dict[str, Any]] = []
     scanned_files: Set[str] = set()
     current_file: Optional[str] = None
+    deleted_candidate: Optional[str] = None
     old_line = 0
     new_line = 0
 
-    # Buffer hunk deleted/added lines to avoid false removed_guard when guard moved/edited in same hunk
     hunk_deleted: List[Tuple[int, str]] = []
     hunk_added_texts: Set[str] = set()
     prev_added_except: Optional[Tuple[int, str]] = None
@@ -233,10 +485,16 @@ def scan_diff(
         hunk_added_texts = set()
         prev_added_except = None
 
-    for raw_line in diff_text.splitlines():
+    all_lines = diff_text.splitlines()
+    truncated = len(all_lines) > max_scan_lines
+    for raw_line in all_lines[:max_scan_lines]:
         if raw_line.startswith("diff --git "):
             flush_hunk()
             current_file = None
+            deleted_candidate = None
+            continue
+        if raw_line.startswith("--- a/"):
+            deleted_candidate = raw_line[6:].strip()
             continue
         if raw_line.startswith("+++ b/"):
             candidate_file = raw_line[6:].strip()
@@ -247,7 +505,11 @@ def scan_diff(
                 scanned_files.add(current_file)
             continue
         if raw_line.startswith("+++ /dev/null"):
-            current_file = None
+            if deleted_candidate and Path(deleted_candidate).suffix.lower() not in DOC_EXTENSIONS:
+                current_file = deleted_candidate
+                scanned_files.add(current_file)
+            else:
+                current_file = None
             continue
         if raw_line.startswith("@@ "):
             flush_hunk()
@@ -271,7 +533,6 @@ def scan_diff(
             code = raw_line[1 : 1 + max_line_len]
             hunk_added_texts.add(code.strip())
             if len(hits) < max_hits and not COMMENT_ONLY_RE.match(code):
-                # Multi-line Python `except ...:\n    pass` check
                 if prev_added_except is not None and PY_PASS_ONLY_RE.match(code):
                     ex_line, ex_code = prev_added_except
                     hits.append(
@@ -298,13 +559,18 @@ def scan_diff(
                         continue
                     if category == "secret_literal" and SECRET_PLACEHOLDER_RE.search(code):
                         continue
+                    snippet = (
+                        redact_secret_snippet(code.strip())
+                        if category == "secret_literal"
+                        else code.strip()[:160]
+                    )
                     hits.append(
                         {
                             "file": current_file,
                             "line": new_line,
                             "category": category,
                             "severity_hint": severity,
-                            "snippet": code.strip()[:160],
+                            "snippet": snippet,
                         }
                     )
             new_line += 1
@@ -316,7 +582,7 @@ def scan_diff(
             prev_added_except = None
 
     flush_hunk()
-    return len(scanned_files), hits
+    return len(scanned_files), hits, truncated
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -333,6 +599,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", default=None, help="Base ref (commits mode)")
     parser.add_argument("--head", default=None, help="Head ref (commits mode, default: HEAD)")
     parser.add_argument(
+        "--merge-base",
+        action="store_true",
+        help="Use git merge-base(base, head) for PR three-dot semantics in commits mode",
+    )
+    parser.add_argument(
         "--max-line-len",
         type=int,
         default=500,
@@ -340,6 +611,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-hits", type=int, default=100, help="Maximum hits to emit (default: 100)"
+    )
+    parser.add_argument(
+        "--max-scan-lines",
+        type=int,
+        default=MAX_SCAN_LINES,
+        help=f"Maximum total diff lines scanned (default: {MAX_SCAN_LINES})",
     )
     return parser
 
@@ -359,37 +636,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     try:
-        resolved_base, resolved_head, diff_text = collect_zero_context_diff(
-            repo, args.mode, args.base, args.head
+        resolved_base, resolved_head, changed_files, diff_text, collect_truncated = (
+            collect_zero_context_diff(
+                repo, args.mode, args.base, args.head, merge_base=bool(args.merge_base)
+            )
         )
     except (ValueError, subprocess.CalledProcessError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
 
-    snapshot_sha = hashlib.sha256(
-        f"mode={args.mode}\nbase={resolved_base}\nhead={resolved_head}\n{diff_text}".encode(
-            "utf-8", errors="replace"
-        )
-    ).hexdigest()
+    snapshot_sha = compute_snapshot_sha(
+        repo, args.mode, resolved_base, resolved_head, changed_files
+    )
 
-    scanned_files, hits = scan_diff(
+    scanned_files, hits, scan_truncated = scan_diff(
         diff_text,
         max_line_len=max(1, args.max_line_len),
         max_hits=max(1, args.max_hits),
+        max_scan_lines=max(1, args.max_scan_lines),
     )
+
+    non_doc_text_changes = [
+        f
+        for f in changed_files
+        if Path(f["path"]).suffix.lower() not in DOC_EXTENSIONS and (f["added"] + f["deleted"]) > 0
+    ]
+    degraded = bool(non_doc_text_changes) and scanned_files == 0
 
     output = {
         "mode": args.mode,
+        "merge_base": bool(args.merge_base and args.mode == "commits"),
         "base": resolved_base,
         "head": resolved_head,
         "snapshot_sha": snapshot_sha,
         "disclaimer": DISCLAIMER,
+        "truncated": bool(collect_truncated or scan_truncated),
+        "degraded": degraded,
         "scanned_files": scanned_files,
         "hit_count": len(hits),
         "hits": hits,
     }
     print(json.dumps(output, indent=2, ensure_ascii=False))
-    return 0
+    return 1 if degraded else 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,12 @@
+{
+  "name": "diffproof",
+  "version": "0.1.0",
+  "description": "Evidence-backed, low-noise code review skill with zero-dependency deterministic pre-triage, sink pre-scan, post-fix incremental re-review, and line citation verification.",
+  "author": {
+    "name": "POPO-AI-Devil",
+    "url": "https://github.com/POPO-AI-Devil"
+  },
+  "repository": "https://github.com/POPO-AI-Devil/diffproof",
+  "license": "MIT",
+  "skills": "./skills/"
+}

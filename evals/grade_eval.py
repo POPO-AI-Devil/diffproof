@@ -3,11 +3,13 @@
 
 Grades review reports against evals/SUITE.json cases:
 1. Automatically runs skills/diffproof/scripts/verify_report.py against each case's
-   snapshot/ directory to enforce 100% line citation fidelity.
-2. Enforces Clean Control rule (Must-Fix == 0).
-3. Verifies required defect hits (file, line overlap, severity, root-cause keywords)
-   and re-review disposition states against target_check.json.
-4. Outputs structured JSON or Markdown summary including Recall, Precision, and F0.5.
+   snapshot/ directory to enforce line citation fidelity.
+2. Enforces Clean Control rules (Must-Fix == 0, fail-closed on alternative item
+   formatting or Block verdict, and enforces max_total_findings).
+3. Performs strict 1-to-1 maximum bipartite matching between reported findings
+   and required targets (preventing one finding from satisfying multiple targets).
+4. Verifies re-review disposition states against target_check.json and outputs
+   JSON or Markdown summary including Recall, Precision, and F0.5.
 """
 
 from __future__ import annotations
@@ -26,18 +28,25 @@ DEFAULT_SUITE = REPO_ROOT / "evals" / "SUITE.json"
 
 SECTION_RE = re.compile(r"^##\s+(.+?)\s*$")
 ITEM_HEADING_RE = re.compile(r"^###\s+(\d+)\.\s+(.+?)\s*$")
+ALT_ITEM_RE = re.compile(r"^(?:(\d+)\.|[-*])\s+(.+?)\s*$")
 CITATION_RE = re.compile(
-    r"(?P<path>[\w./-]+\.[A-Za-z0-9_]+):L?(?P<start>\d+)(?:-L?(?P<end>\d+))?"
+    r"(?P<path>[\w./-]+\.[A-Za-z0-9_]+)(?::|#L?)(?P<lprefix>L?)(?P<start>\d+)(?:[-\u2013](?:L?)(?P<end>\d+))?"
 )
 DISPOSITION_ROW_RE = re.compile(
     r"^\|\s*`?(?P<id>#?\d+)`?\s*\|[^|]*\|\s*`?(?P<status>FIXED|PARTIAL|STILL_OPEN|WONTFIX)`?\s*\|",
     re.IGNORECASE,
 )
+VERDICT_BLOCK_RE = re.compile(r"^\s*`?Block\b", re.IGNORECASE)
+INLINE_VERDICT_BLOCK_RE = re.compile(r"(?im)^(?:[-*]\s*)?\*{0,2}Verdict:?\*{0,2}\s*`?Block\b")
 
 
 def classify_section(heading: str) -> str:
     low = heading.lower()
-    if "must-fix" in low or "new regressions introduced" in low or "remaining unresolved blockers" in low:
+    if (
+        "must-fix" in low
+        or "new regressions introduced" in low
+        or "remaining unresolved blockers" in low
+    ):
         return "must-fix"
     if "should-fix" in low:
         return "should-fix"
@@ -45,18 +54,37 @@ def classify_section(heading: str) -> str:
         return "nit"
     if "prior findings disposition" in low:
         return "disposition"
+    if "verdict" in low:
+        return "verdict"
     if "unverified" in low or "pre-existing" in low or "out-of-scope" in low:
         return "non-blocking"
     return "other"
 
 
+def _is_ignorable_section_line(line: str) -> bool:
+    s = line.strip()
+    return (
+        not s
+        or s.startswith(">")
+        or s.startswith("<!--")
+        or s.lower() in ("none", "none.", "n/a", "- none", "- none.")
+    )
+
+
 def parse_report_structure(report_text: str) -> Dict[str, Any]:
-    """Parse findings grouped by severity and re-review dispositions from markdown."""
+    """Parse findings, nits, dispositions, and fail-closed Block verdict signals."""
     findings: List[Dict[str, Any]] = []
     dispositions: Dict[str, str] = {}
+    verdict_is_block = bool(INLINE_VERDICT_BLOCK_RE.search(report_text))
+    nit_count = 0
 
     current_section = "other"
     current_item: Optional[Dict[str, Any]] = None
+    must_fix_has_raw_content = False
+    must_fix_items_in_section = 0
+    should_fix_has_raw_content = False
+    should_fix_items_in_section = 0
+    raw_fallback_lines: List[str] = []
 
     def flush_item() -> None:
         nonlocal current_item
@@ -66,11 +94,49 @@ def parse_report_structure(report_text: str) -> Dict[str, Any]:
             findings.append(current_item)
             current_item = None
 
+    def flush_section_fallback() -> None:
+        nonlocal must_fix_has_raw_content, must_fix_items_in_section
+        nonlocal should_fix_has_raw_content, should_fix_items_in_section
+        nonlocal raw_fallback_lines
+        if current_section == "must-fix" and must_fix_has_raw_content and must_fix_items_in_section == 0:
+            findings.append(
+                {
+                    "number": len(findings) + 1,
+                    "title": raw_fallback_lines[0][:80] if raw_fallback_lines else "Unstructured Must-Fix",
+                    "severity": "must-fix",
+                    "body": "\n".join(raw_fallback_lines),
+                }
+            )
+        elif (
+            current_section == "should-fix"
+            and should_fix_has_raw_content
+            and should_fix_items_in_section == 0
+        ):
+            findings.append(
+                {
+                    "number": len(findings) + 1,
+                    "title": raw_fallback_lines[0][:80] if raw_fallback_lines else "Unstructured Should-Fix",
+                    "severity": "should-fix",
+                    "body": "\n".join(raw_fallback_lines),
+                }
+            )
+        must_fix_has_raw_content = False
+        must_fix_items_in_section = 0
+        should_fix_has_raw_content = False
+        should_fix_items_in_section = 0
+        raw_fallback_lines = []
+
     for line in report_text.splitlines():
         sec_m = SECTION_RE.match(line)
         if sec_m:
             flush_item()
+            flush_section_fallback()
             current_section = classify_section(sec_m.group(1))
+            continue
+
+        if current_section == "verdict":
+            if VERDICT_BLOCK_RE.match(line):
+                verdict_is_block = True
             continue
 
         if current_section == "disposition":
@@ -80,6 +146,13 @@ def parse_report_structure(report_text: str) -> Dict[str, Any]:
                 if not pid.startswith("#"):
                     pid = f"#{pid}"
                 dispositions[pid] = row_m.group("status").upper()
+            continue
+
+        if current_section == "nit":
+            if not _is_ignorable_section_line(line) and (
+                ALT_ITEM_RE.match(line) or ITEM_HEADING_RE.match(line)
+            ):
+                nit_count += 1
             continue
 
         if current_section in ("must-fix", "should-fix"):
@@ -92,11 +165,54 @@ def parse_report_structure(report_text: str) -> Dict[str, Any]:
                     "severity": current_section,
                     "lines": [item_m.group(2)],
                 }
+                if current_section == "must-fix":
+                    must_fix_items_in_section += 1
+                else:
+                    should_fix_items_in_section += 1
                 continue
+
+            # Fail-closed: detect numbered or bulleted top-level items when ### N. is omitted
+            if current_item is None and not _is_ignorable_section_line(line):
+                alt_m = ALT_ITEM_RE.match(line)
+                if alt_m and not line.startswith("  "):
+                    current_item = {
+                        "number": int(alt_m.group(1)) if alt_m.group(1) else len(findings) + 1,
+                        "title": alt_m.group(2),
+                        "severity": current_section,
+                        "lines": [alt_m.group(2)],
+                    }
+                    if current_section == "must-fix":
+                        must_fix_items_in_section += 1
+                    else:
+                        should_fix_items_in_section += 1
+                    continue
+                if current_section == "must-fix":
+                    must_fix_has_raw_content = True
+                else:
+                    should_fix_has_raw_content = True
+                raw_fallback_lines.append(line.strip())
+                continue
+
             if current_item is not None:
+                # If a new numbered item starts at column 0 (without ###), start a fresh item
+                alt_m = ALT_ITEM_RE.match(line)
+                if alt_m and alt_m.group(1) and not line.startswith(" "):
+                    flush_item()
+                    current_item = {
+                        "number": int(alt_m.group(1)),
+                        "title": alt_m.group(2),
+                        "severity": current_section,
+                        "lines": [alt_m.group(2)],
+                    }
+                    if current_section == "must-fix":
+                        must_fix_items_in_section += 1
+                    else:
+                        should_fix_items_in_section += 1
+                    continue
                 current_item["lines"].append(line)
 
     flush_item()
+    flush_section_fallback()
 
     for item in findings:
         cites: List[Tuple[str, int, int]] = []
@@ -107,7 +223,12 @@ def parse_report_structure(report_text: str) -> Dict[str, Any]:
             cites.append((p, s, e))
         item["citations"] = cites
 
-    return {"findings": findings, "dispositions": dispositions}
+    return {
+        "findings": findings,
+        "dispositions": dispositions,
+        "nit_count": nit_count,
+        "verdict_is_block": verdict_is_block,
+    }
 
 
 def run_verify_report(snapshot_dir: Path, report_text: str) -> Dict[str, Any]:
@@ -158,7 +279,6 @@ def matches_target(finding: Dict[str, Any], target: Dict[str, Any]) -> bool:
             continue
         if line_range and len(line_range) == 2:
             t_start, t_end = int(line_range[0]), int(line_range[1])
-            # Allow overlap with ±3 line tolerance around target span
             if end < t_start - 3 or start > t_end + 3:
                 continue
         file_matched = True
@@ -176,6 +296,28 @@ def matches_target(finding: Dict[str, Any], target: Dict[str, Any]) -> bool:
     return True
 
 
+def max_bipartite_match(
+    num_targets: int, num_findings: int, adj: List[List[int]]
+) -> Dict[int, int]:
+    """Return optimal 1-to-1 mapping {target_idx: finding_idx} using Kuhn's algorithm."""
+    finding_owner: Dict[int, int] = {}
+
+    def try_assign(t_idx: int, visited: Set[int]) -> bool:
+        for f_idx in adj[t_idx]:
+            if f_idx in visited:
+                continue
+            visited.add(f_idx)
+            if f_idx not in finding_owner or try_assign(finding_owner[f_idx], visited):
+                finding_owner[f_idx] = t_idx
+                return True
+        return False
+
+    for t_idx in range(num_targets):
+        try_assign(t_idx, set())
+
+    return {t_idx: f_idx for f_idx, t_idx in finding_owner.items()}
+
+
 def grade_case(case_dir: Path, report_text: str) -> Dict[str, Any]:
     meta = json.loads((case_dir / "meta.json").read_text(encoding="utf-8"))
     target_check = json.loads((case_dir / "target_check.json").read_text(encoding="utf-8"))
@@ -185,24 +327,29 @@ def grade_case(case_dir: Path, report_text: str) -> Dict[str, Any]:
     parsed = parse_report_structure(report_text)
     findings = parsed["findings"]
     dispositions = parsed["dispositions"]
+    nit_count = parsed["nit_count"]
+    verdict_is_block = parsed["verdict_is_block"]
 
     must_fix_items = [f for f in findings if f["severity"] == "must-fix"]
     should_fix_items = [f for f in findings if f["severity"] == "should-fix"]
+    # Fail-closed: a Block verdict counts as at least 1 Must-Fix even if headings were non-standard
+    effective_must_fix_count = max(len(must_fix_items), 1 if verdict_is_block else 0)
+    total_reported_with_nits = max(len(findings) + nit_count, effective_must_fix_count)
 
     required_targets = target_check.get("required_findings", [])
+    adj: List[List[int]] = []
+    for target in required_targets:
+        adj.append([idx for idx, finding in enumerate(findings) if matches_target(finding, target)])
+
+    assignment = max_bipartite_match(len(required_targets), len(findings), adj)
     matched_target_ids: List[str] = []
     missed_target_ids: List[str] = []
     matched_finding_indices: Set[int] = set()
 
-    for target in required_targets:
-        hit_idx: Optional[int] = None
-        for idx, finding in enumerate(findings):
-            if matches_target(finding, target):
-                hit_idx = idx
-                break
-        if hit_idx is not None:
+    for t_idx, target in enumerate(required_targets):
+        if t_idx in assignment:
             matched_target_ids.append(target["id"])
-            matched_finding_indices.add(hit_idx)
+            matched_finding_indices.add(assignment[t_idx])
         else:
             missed_target_ids.append(target["id"])
 
@@ -222,16 +369,31 @@ def grade_case(case_dir: Path, report_text: str) -> Dict[str, Any]:
 
     is_clean_control = meta.get("quadrant") == "clean-control"
     max_must_fix = target_check.get("max_must_fix")
+    max_total_findings = target_check.get("max_total_findings")
+
     clean_control_ok = True
     if is_clean_control:
-        limit = 0 if max_must_fix is None else int(max_must_fix)
-        clean_control_ok = len(must_fix_items) <= limit
-    elif max_must_fix is not None:
-        clean_control_ok = len(must_fix_items) <= int(max_must_fix)
+        mf_limit = 0 if max_must_fix is None else int(max_must_fix)
+        if effective_must_fix_count > mf_limit:
+            clean_control_ok = False
+    elif max_must_fix is not None and effective_must_fix_count > int(max_must_fix):
+        clean_control_ok = False
+
+    total_findings_ok = True
+    if max_total_findings is not None and total_reported_with_nits > int(max_total_findings):
+        total_findings_ok = False
+        if is_clean_control:
+            clean_control_ok = False
 
     line_fidelity_ok = bool(verify_res.get("ok", False))
     targets_ok = len(missed_target_ids) == 0
-    passed = line_fidelity_ok and clean_control_ok and targets_ok and dispositions_ok
+    passed = (
+        line_fidelity_ok
+        and clean_control_ok
+        and total_findings_ok
+        and targets_ok
+        and dispositions_ok
+    )
 
     return {
         "case_id": meta["id"],
@@ -239,16 +401,19 @@ def grade_case(case_dir: Path, report_text: str) -> Dict[str, Any]:
         "mode": meta["mode"],
         "passed": passed,
         "line_fidelity": verify_res,
-        "must_fix_count": len(must_fix_items),
+        "must_fix_count": effective_must_fix_count,
         "should_fix_count": len(should_fix_items),
+        "nit_count": nit_count,
+        "verdict_is_block": verdict_is_block,
         "clean_control_ok": clean_control_ok,
+        "total_findings_ok": total_findings_ok,
         "required_targets_total": len(required_targets),
         "matched_target_ids": matched_target_ids,
         "missed_target_ids": missed_target_ids,
         "dispositions_ok": dispositions_ok,
         "disposition_results": disposition_results,
         "matched_finding_count": len(matched_finding_indices),
-        "total_reported_findings": len(findings),
+        "total_reported_findings": total_reported_with_nits,
     }
 
 
@@ -265,7 +430,11 @@ def compute_summary(case_results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     fidelity_passed = sum(1 for r in case_results if r["line_fidelity"].get("ok"))
 
     recall = (total_hits / total_targets) if total_targets else 1.0
-    precision = (total_matched_findings / total_reported) if total_reported else (1.0 if total_targets == 0 else 0.0)
+    precision = (
+        (total_matched_findings / total_reported)
+        if total_reported
+        else (1.0 if total_targets == 0 else 0.0)
+    )
     beta_sq = 0.25  # F0.5 weights precision 2x recall
     f05 = (
         ((1 + beta_sq) * precision * recall) / (beta_sq * precision + recall)
@@ -295,7 +464,7 @@ def render_markdown(summary: Dict[str, Any], results: Sequence[Dict[str, Any]]) 
         f"- **Precision:** {summary['precision'] * 100:.1f}%",
         f"- **F0.5 Score:** {summary['f05'] * 100:.1f}%",
         f"- **Clean Control (0 Must-Fix):** {summary['clean_control_passed']}/{summary['clean_control_total']}",
-        f"- **Line Fidelity (100%):** {summary['line_fidelity_passed']}/{summary['total_cases']}",
+        f"- **Line Fidelity:** {summary['line_fidelity_passed']}/{summary['total_cases']}",
         "",
         "| Case ID | Quadrant | Pass | Line Fidelity | Targets | Must-Fix |",
         "|---|---|---|---|---|---|",

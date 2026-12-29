@@ -1,10 +1,8 @@
 diff --git a/src/routes/audit.py b/src/routes/audit.py
-index 3333333..4444444 100644
+index 0e50b3e..524d1bd 100644
 --- a/src/routes/audit.py
 +++ b/src/routes/audit.py
-@@ -1,10 +1,8 @@
- from src.auth import require_admin
- from src.db import fetch_tenant_events
+@@ -3,6 +3,6 @@ from src.db import fetch_tenant_events
  
  
  def export_audit_log(request, tenant_id: str) -> dict:

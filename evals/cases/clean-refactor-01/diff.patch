@@ -1,8 +1,8 @@
 diff --git a/src/slug.py b/src/slug.py
-index 8888888..9999999 100644
+index e3e33cc..4d30e47 100644
 --- a/src/slug.py
 +++ b/src/slug.py
-@@ -1,6 +1,11 @@
+@@ -1,6 +1,10 @@
 +def normalize_slug(raw: str) -> str:
 +    return "-".join(raw.strip().lower().split())
 +

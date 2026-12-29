@@ -1,6 +1,6 @@
 diff --git a/src/wallet.py b/src/wallet.py
 new file mode 100644
-index 0000000..5555555
+index 0000000..5fac479
 --- /dev/null
 +++ b/src/wallet.py
 @@ -0,0 +1,15 @@
