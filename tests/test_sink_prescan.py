@@ -110,6 +110,16 @@ class TestSinkPrescan(unittest.TestCase):
             self.assertIn("****", secret_hits[0]["snippet"])
             self.assertNotIn(secret_val, proc.stdout)
 
+            # Inline secret inside a non-secret_literal sink (e.g. shell_exec) is ALSO redacted
+            inline_tok = "ghp_ZzYyXxWwVvUuTtSsRrQqPpOoNnMm1234"
+            (repo / "cmd.py").write_text(
+                f"import os\nos.system('curl -H {inline_tok} ' + req.url)\n",
+                encoding="utf-8",
+            )
+            proc_inline = run_prescan(repo, "--mode", "worktree")
+            self.assertEqual(proc_inline.returncode, 0, proc_inline.stderr)
+            self.assertNotIn(inline_tok, proc_inline.stdout)
+
             # SafeLoader yaml.load must not produce an extra unsafe_deserialize hit
             deser_hits = [h for h in data["hits"] if h["category"] == "unsafe_deserialize"]
             self.assertEqual(len(deser_hits), 1)

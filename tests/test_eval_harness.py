@@ -212,6 +212,24 @@ Ship after Should-Fix (optional).
         self.assertFalse(case["passed"])
         self.assertIn("caller-null-destructure", case["missed_target_ids"])
 
+    def test_clean_control_ignores_no_blocking_findings_placeholder(self) -> None:
+        report = """# DiffProof Review Report
+## Must-Fix (Blocking)
+No blocking findings.
+
+## What This Change Does
+Extracts `normalize_slug` in `src/slug.py:L1-L10`.
+
+## Verdict
+Ship.
+"""
+        rc, payload = grade_single("clean-refactor-01", report)
+        self.assertEqual(rc, 0, payload)
+        case = payload["cases"][0]
+        self.assertTrue(case["passed"])
+        self.assertTrue(case["clean_control_ok"])
+        self.assertEqual(case["must_fix_count"], 0)
+
     def test_hallucinated_line_fails_line_fidelity(self) -> None:
         hallucinated = """## Must-Fix (Blocking)
 ### 1. Removed auth

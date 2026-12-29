@@ -132,7 +132,14 @@ class TestDiffTriage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td))
             (repo / "svc.py").write_text(
-                "def check_order(req):\n    require_auth(req)\n    return 1\n",
+                "import os\n\n"
+                "def check_order(req):\n"
+                "    step1 = 1\n"
+                "    step2 = 2\n"
+                "    step3 = 3\n"
+                "    step4 = 4\n"
+                "    require_auth(req)\n"
+                "    return step1 + step2 + step3 + step4\n",
                 encoding="utf-8",
             )
             (repo / "caller.py").write_text("from svc import check_order\n", encoding="utf-8")
@@ -147,7 +154,14 @@ class TestDiffTriage(unittest.TestCase):
             git(repo, "config", "diff.external", "/usr/bin/false")
 
             (repo / "svc.py").write_text(
-                "import os\ndef check_order(req):\n    os.system(req.cmd)\n    return 1\n",
+                "import os\n\n"
+                "def check_order(req):\n"
+                "    step1 = 1\n"
+                "    step2 = 2\n"
+                "    step3 = 3\n"
+                "    step4 = 4\n"
+                "    os.system(req.cmd)\n"
+                "    return step1 + step2 + step3 + step4\n",
                 encoding="utf-8",
             )
             env = dict(os.environ)
@@ -306,6 +320,72 @@ class TestDiffTriage(unittest.TestCase):
             proc = run_triage(repo, "--mode", "worktree", "--max-diff-lines", "5")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertTrue(json.loads(proc.stdout)["truncated"])
+
+    def test_snapshot_sha_changes_when_bytes_after_1mib_change(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            (repo / "init.txt").write_text("init\n", encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "init")
+
+            big = repo / "big_data.py"
+            prefix = "# " + ("A" * (1024 * 1024 + 100)) + "\n"
+            big.write_text(prefix + "tail = 1\n", encoding="utf-8")
+
+            t1 = json.loads(run_triage(repo, "--mode", "worktree").stdout)
+            p1 = json.loads(
+                subprocess.check_output(
+                    [sys.executable, str(PRESCAN_SCRIPT), "--repo", str(repo), "--mode", "worktree"],
+                    text=True,
+                )
+            )
+            self.assertEqual(t1["snapshot_sha"], p1["snapshot_sha"])
+
+            # Modify bytes strictly past the 1 MiB mark
+            big.write_text(prefix + "tail = 2\n", encoding="utf-8")
+            t2 = json.loads(run_triage(repo, "--mode", "worktree").stdout)
+            p2 = json.loads(
+                subprocess.check_output(
+                    [sys.executable, str(PRESCAN_SCRIPT), "--repo", str(repo), "--mode", "worktree"],
+                    text=True,
+                )
+            )
+            self.assertEqual(t2["snapshot_sha"], p2["snapshot_sha"])
+            self.assertNotEqual(t1["snapshot_sha"], t2["snapshot_sha"])
+
+    def test_untouched_neighbor_function_not_polluting_changed_symbols(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            (repo / "mod.py").write_text(
+                "def changed_fn():\n"
+                "    return 1\n"
+                "\n"
+                "def untouched_neighbor():\n"
+                "    return 2\n",
+                encoding="utf-8",
+            )
+            (repo / "use_neighbor.py").write_text(
+                "from mod import untouched_neighbor\nuntouched_neighbor()\n",
+                encoding="utf-8",
+            )
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "base")
+
+            # Change only the return inside changed_fn; untouched_neighbor sits in 3-line context
+            (repo / "mod.py").write_text(
+                "def changed_fn():\n"
+                "    return 42\n"
+                "\n"
+                "def untouched_neighbor():\n"
+                "    return 2\n",
+                encoding="utf-8",
+            )
+            proc = run_triage(repo, "--mode", "worktree")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(proc.stdout)
+            syms = {s["symbol"] for s in data["changed_symbols"]}
+            self.assertNotIn("untouched_neighbor", syms)
+            self.assertEqual(data["callers_1hop"], [])
 
 
 if __name__ == "__main__":

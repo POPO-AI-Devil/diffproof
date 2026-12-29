@@ -568,7 +568,11 @@ def compute_snapshot_sha(
             if in_repo and os.path.isfile(candidate):
                 try:
                     with open(candidate, "rb") as fh:
-                        h.update(fh.read(MAX_UNTRACKED_BYTES))
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            h.update(chunk)
                 except OSError:
                     h.update(b"<UNREADABLE>")
         else:
@@ -631,10 +635,8 @@ def extract_changed_symbols(
             parts = line.split("@@", 2)
             if len(parts) == 3 and parts[2].strip():
                 candidate_code = parts[2].strip()
-        elif (
-            (line.startswith("+") and not line.startswith("+++"))
-            or (line.startswith("-") and not line.startswith("---"))
-            or line.startswith(" ")
+        elif (line.startswith("+") and not line.startswith("+++")) or (
+            line.startswith("-") and not line.startswith("---")
         ):
             candidate_code = line[1:]
 

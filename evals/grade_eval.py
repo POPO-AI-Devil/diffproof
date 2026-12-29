@@ -61,14 +61,26 @@ def classify_section(heading: str) -> str:
     return "other"
 
 
+PLACEHOLDER_LINES = frozenset(
+    {
+        "none",
+        "n/a",
+        "no blocking findings",
+        "no findings",
+        "no issues",
+        "no issues found",
+        "no must-fix findings",
+        "no should-fix findings",
+    }
+)
+
+
 def _is_ignorable_section_line(line: str) -> bool:
     s = line.strip()
-    return (
-        not s
-        or s.startswith(">")
-        or s.startswith("<!--")
-        or s.lower() in ("none", "none.", "n/a", "- none", "- none.")
-    )
+    if not s or s.startswith(">") or s.startswith("<!--"):
+        return True
+    normalized = s.lstrip("-* ").strip().rstrip(".").lower()
+    return normalized in PLACEHOLDER_LINES
 
 
 def parse_report_structure(report_text: str) -> Dict[str, Any]:

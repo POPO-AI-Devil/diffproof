@@ -63,7 +63,7 @@ class TestVerifyReport(unittest.TestCase):
 
             report = (
                 "Reviewed at 10:45 UTC against https://example.com:8080/src/fake.py:999\n"
-                "Also ignore http://localhost:3000 and file:///etc/passwd:1\n"
+                "Also ignore http://localhost:3000, 127.0.0.1:8080, 169.254.169.254:80, and file:///etc/passwd:1\n"
                 "- **Location:** `src/app.py:L1-L10`\n"
                 "- En-dash & hash: `src/app.py#L2\u2013L20` and src/app.py#L12-L25\n"
                 "- Spaced backticked: `my file.py:3`\n"

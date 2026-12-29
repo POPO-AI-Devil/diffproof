@@ -302,7 +302,11 @@ def compute_snapshot_sha(
             if in_repo and os.path.isfile(candidate):
                 try:
                     with open(candidate, "rb") as fh:
-                        h.update(fh.read(MAX_UNTRACKED_BYTES))
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            h.update(chunk)
                 except OSError:
                     h.update(b"<UNREADABLE>")
         else:
@@ -478,7 +482,7 @@ def scan_diff(
                             "line": d_lineno,
                             "category": "removed_guard",
                             "severity_hint": "HIGH",
-                            "snippet": f"-{d_text.strip()[:160]}",
+                            "snippet": f"-{redact_secret_snippet(d_text.strip())}"[:160],
                         }
                     )
         hunk_deleted = []
@@ -541,7 +545,7 @@ def scan_diff(
                             "line": ex_line,
                             "category": "silent_catch",
                             "severity_hint": "MEDIUM",
-                            "snippet": f"{ex_code.strip()} {code.strip()}"[:160],
+                            "snippet": redact_secret_snippet(f"{ex_code.strip()} {code.strip()}"),
                         }
                     )
                     prev_added_except = None
@@ -559,11 +563,7 @@ def scan_diff(
                         continue
                     if category == "secret_literal" and SECRET_PLACEHOLDER_RE.search(code):
                         continue
-                    snippet = (
-                        redact_secret_snippet(code.strip())
-                        if category == "secret_literal"
-                        else code.strip()[:160]
-                    )
+                    snippet = redact_secret_snippet(code.strip())
                     hits.append(
                         {
                             "file": current_file,

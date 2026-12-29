@@ -56,6 +56,7 @@ EXTENSIONLESS_FILES = frozenset(
 )
 
 NON_FILE_TLDS = frozenset({"com", "org", "net", "io", "dev", "gov", "edu", "local"})
+IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 
 # 1) Backticked citations (supports spaces in filenames, : or #, - or en-dash)
 BACKTICK_CITATION_RE = re.compile(
@@ -109,8 +110,8 @@ def run_git(
 
 
 def looks_like_file_citation(path_token: str, has_l_prefix: bool) -> bool:
-    """Filter out timestamps/ports while keeping real paths and traversal attempts."""
-    if not path_token or path_token.isdigit():
+    """Filter out timestamps/ports/IPv4 while keeping real paths and traversal attempts."""
+    if not path_token or path_token.isdigit() or IPV4_RE.match(path_token):
         return False
     if "/" in path_token:
         return True
