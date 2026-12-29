@@ -1,0 +1,8 @@
+{
+  "id": "security-removed-auth-01",
+  "quadrant": "security",
+  "mode": "first-pass",
+  "language": "python",
+  "expected_load": "Public-facing multi-tenant SaaS REST API",
+  "summary": "Simplify export_audit_log endpoint handler during router cleanup."
+}

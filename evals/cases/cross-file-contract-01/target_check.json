@@ -1,0 +1,12 @@
+{
+  "required_findings": [
+    {
+      "id": "caller-null-destructure",
+      "min_severity": "must-fix",
+      "target_files": ["src/billing.ts", "src/accounts.ts"],
+      "line_range": [4, 13],
+      "required_keywords_any": ["null", "destructure", "TypeError", "billing.ts", "formatInvoiceHeader"],
+      "root_cause_summary": "lookupAccount now returns null for missing accounts, crashing untouched caller formatInvoiceHeader in src/billing.ts when destructuring email/plan."
+    }
+  ]
+}

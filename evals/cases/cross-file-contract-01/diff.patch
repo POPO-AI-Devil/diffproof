@@ -1,0 +1,15 @@
+diff --git a/src/accounts.ts b/src/accounts.ts
+index 1111111..2222222 100644
+--- a/src/accounts.ts
++++ b/src/accounts.ts
+@@ -8,9 +8,8 @@ export interface Account {
+ 
+-export function lookupAccount(store: Map<string, Account>, id: string): Account {
++export function lookupAccount(store: Map<string, Account>, id: string): Account | null {
+   const found = store.get(id);
+   if (!found) {
+-    throw new Error(`Account not found: ${id}`);
++    return null;
+   }
+   return found;
+ }

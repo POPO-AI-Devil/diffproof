@@ -1,0 +1,8 @@
+{
+  "id": "concurrency-toctou-01",
+  "quadrant": "concurrency",
+  "mode": "first-pass",
+  "language": "python",
+  "expected_load": "Multi-worker payment service sharing PostgreSQL across 8 replicas",
+  "summary": "Add debit_wallet function to deduct user balance and record ledger entry."
+}

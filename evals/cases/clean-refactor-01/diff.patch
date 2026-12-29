@@ -1,0 +1,17 @@
+diff --git a/src/slug.py b/src/slug.py
+index 8888888..9999999 100644
+--- a/src/slug.py
++++ b/src/slug.py
+@@ -1,6 +1,11 @@
++def normalize_slug(raw: str) -> str:
++    return "-".join(raw.strip().lower().split())
++
++
+ def export_filename(title: str) -> str:
+-    return "-".join(title.strip().lower().split()) + ".csv"
++    return normalize_slug(title) + ".csv"
+ 
+ 
+ def preview_title(title: str) -> str:
+-    return "-".join(title.strip().lower().split()) + ".html"
++    return normalize_slug(title) + ".html"

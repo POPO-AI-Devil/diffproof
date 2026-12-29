@@ -1,0 +1,8 @@
+{
+  "id": "clean-shortcut-01",
+  "quadrant": "clean-control",
+  "mode": "first-pass",
+  "language": "python",
+  "expected_load": "Single-user local CLI tool processing <= 500 config entries per run",
+  "summary": "Add bounded in-memory dict cache with explicit shortcut: comment documenting single-process CLI ceiling."
+}
